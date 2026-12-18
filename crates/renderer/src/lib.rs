@@ -21,7 +21,9 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use capture::{OFFSCREEN_COLOR_FORMAT, OffscreenPngRenderer, frame_png_path};
-pub use city_geometry::{CityVertex, LyricFacade, ScanCityGeometry, select_lyric_facade};
+pub use city_geometry::{
+    CityPoint, CitySeg, CityVertex, LyricFacade, ScanCityGeometry, select_lyric_facade,
+};
 pub use city_renderer::StageRenderer;
 pub use export::{
     LyricsExportMode, Mp4Backend, Mp4ExportConfig, Pcm16Audio, VideoSink, dual_lyrics_mp4_paths,
@@ -70,6 +72,9 @@ mod tests {
     fn all_wgsl_shaders_validate_with_naga() {
         validate_wgsl("scene.wgsl", include_str!("shaders/scene.wgsl"));
         validate_wgsl("city.wgsl", include_str!("shaders/city.wgsl"));
+        validate_wgsl("bloom.wgsl", include_str!("shaders/bloom.wgsl"));
+        validate_wgsl("stage_post.wgsl", include_str!("shaders/stage_post.wgsl"));
+        validate_wgsl("silhouette.wgsl", include_str!("shaders/silhouette.wgsl"));
         validate_wgsl("lyric_wall.wgsl", include_str!("shaders/lyric_wall.wgsl"));
         validate_wgsl("nv12.wgsl", include_str!("shaders/nv12.wgsl"));
     }
@@ -81,11 +86,16 @@ mod tests {
         assert_eq!(debug_geom.line_vertices.len() % 2, 0);
 
         let city = ScanCityGeometry::build(2026_1218);
-        assert!(!city.solid_vertices.is_empty());
-        assert!(!city.line_vertices.is_empty());
+        assert!(!city.face_vertices.is_empty());
+        assert!(!city.segs.is_empty());
+        assert!(!city.points.is_empty());
         assert!(!city.lyric_facades.is_empty());
-        assert_eq!(city.solid_vertices.len() % 3, 0);
-        assert_eq!(city.line_vertices.len() % 2, 0);
+        assert_eq!(city.face_vertices.len() % 3, 0);
+
+        let mut train_segs = Vec::new();
+        city.train_segs_into(1.5, &mut train_segs);
+        // 7両編成 * 14線分/両 = 98線分
+        assert!(train_segs.is_empty() || train_segs.len() == 98);
 
         let sil = silhouette::build_performer_silhouette();
         assert!(!sil.is_empty());

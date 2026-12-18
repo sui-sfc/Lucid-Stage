@@ -32,14 +32,14 @@ impl SceneMode {
 /// テーマプリセット（各テーマは基調色＋アクセント色＋白で構成）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StageTheme {
-    /// Hand in Hand / ライブステージ向けのティールシアン基調＋マゼンタアクセント。
+    /// Hand in Hand / ライブステージ向けのシアンティール線画＋ビビッドマゼンタ走査光。
     #[default]
     MiraiTeal,
-    /// Lucid 継承のクラシック SCAN CITY シアン＋ミントアクセント。
+    /// Lucid 標準継承の青白ワイヤーフレーム＋電撃オレンジ走査光。
     ScanCyan,
-    /// 夜の都市向けバイオレット基調＋ネオンピンクアクセント。
+    /// 夜の都市向けエレクトリックバイオレット線画＋ネオンピンク走査光。
     VioletPulse,
-    /// 暖色ネオン基調＋クールシアンアクセント。
+    /// アンバーゴールド線画＋アイスシアン走査光。
     AmberNoir,
 }
 
@@ -72,32 +72,32 @@ impl StageTheme {
         }
     }
 
-    /// `(base_rgb, accent_rgb, sky_bottom_rgb, sky_top_rgb)` を線形 RGB で返す。
+    /// `(base_line_rgb, accent_scan_rgb, sky_low_rgb, sky_high_rgb)` を線形 RGB で返す。
     pub fn palette(self) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
         match self {
             Self::MiraiTeal => (
-                [0.10, 0.85, 0.82],
-                [0.98, 0.28, 0.64],
-                [0.015, 0.038, 0.055],
-                [0.004, 0.008, 0.018],
+                [0.22, 0.86, 0.90],
+                [1.00, 0.28, 0.62],
+                [0.008, 0.014, 0.024],
+                [0.003, 0.006, 0.012],
             ),
             Self::ScanCyan => (
-                [0.14, 0.76, 1.00],
-                [0.32, 0.96, 0.72],
-                [0.012, 0.032, 0.060],
-                [0.003, 0.007, 0.016],
+                [0.55, 0.72, 0.94],
+                [1.00, 0.44, 0.12],
+                [0.006, 0.010, 0.020],
+                [0.002, 0.004, 0.010],
             ),
             Self::VioletPulse => (
-                [0.52, 0.36, 1.00],
-                [1.00, 0.34, 0.68],
-                [0.025, 0.015, 0.055],
-                [0.006, 0.004, 0.016],
+                [0.52, 0.44, 1.00],
+                [1.00, 0.30, 0.68],
+                [0.010, 0.006, 0.022],
+                [0.004, 0.002, 0.010],
             ),
             Self::AmberNoir => (
-                [1.00, 0.64, 0.18],
-                [0.20, 0.84, 1.00],
-                [0.038, 0.022, 0.012],
-                [0.008, 0.006, 0.008],
+                [0.95, 0.68, 0.24],
+                [0.22, 0.86, 1.00],
+                [0.012, 0.008, 0.006],
+                [0.004, 0.003, 0.005],
             ),
         }
     }
@@ -108,7 +108,7 @@ impl StageTheme {
 pub struct StageRenderOptions {
     pub scene_mode: SceneMode,
     pub theme: StageTheme,
-    /// 背景の最大輝度上限 (`0.20..=1.00`, 既定 `0.58`)。前景モデルが埋もれないように制限する。
+    /// 背景の最大輝度上限 (`0.20..=1.00`, 既定 `0.65`)。前景モデルが埋もれないように制限する。
     pub max_luma: f32,
     /// ビル側面への歌詞表示オン／オフ。
     pub lyrics_enabled: bool,
@@ -121,7 +121,7 @@ impl Default for StageRenderOptions {
         Self {
             scene_mode: SceneMode::ScanCity,
             theme: StageTheme::MiraiTeal,
-            max_luma: 0.58,
+            max_luma: 0.65,
             lyrics_enabled: true,
             silhouette_enabled: false,
         }

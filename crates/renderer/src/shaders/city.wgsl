@@ -1,66 +1,35 @@
-// SCAN CITY 3D 背景シェーダー（Lucid 継承）
+// SCAN CITY 3D HDR 背景シェーダー（`sui-sfc/Lucid` の `city.wgsl` 継承）
 //
-// - ビル本体: 暗い建築体＋曲構造連動の窓点灯＋スキャンライン波＋照明パルス
-// - ネオン稜線: テーマの基調色＋アクセント色によるワイヤーフレーム輪郭
-// - ステージ帯: 原点周囲の接地リング・床面反射・パースグリッド
-// - 中央セーフゾーン: モデルが立つ中央下部の過度な光を柔らかく減衰
-// - 明度上限 (max_luma): 背景輝度を制御し、前景モデルが埋もれないように保つ
+// 1. 建物の面 (`vs_face` / `fs_face`): 漆黒のモノリス遮蔽面＋微かな走査光＋ステージ床面の接地シャドウ
+// 2. 線 (`vs_line` / `fs_line`): スクリーン空間アンチエイリアスリボン（稜線・階線・道路・線路・格子・電車・ステージリング）
+// 3. 点 (`vs_point` / `fs_point`): 壁面・屋上・路面のライダースパークル粒子＋街路を走る車・歩行者
 
 struct CityUniform {
     view_proj: mat4x4<f32>,
     // xyz = camera_pos, w = time
     cam_time: vec4<f32>,
-    // x = intensity (climax-budgeted), y = beat_pulse, z = scan_radius, w = window_density
+    // x = intensity (climax-budgeted), y = beat_pulse, z = scan_radius, w = window_density (sparkle density)
     stage_fx: vec4<f32>,
     // x = width, y = height, z = max_luma, w = is_final_chorus (0/1)
     screen_cfg: vec4<f32>,
-    // テーマ基調色 (rgb)
+    // x = downbeat_pulse, y = low_band, z = mid_band, w = high_band
+    audio_bands: vec4<f32>,
     col_base: vec4<f32>,
-    // テーマアクセント色 (rgb)
     col_accent: vec4<f32>,
-    // 空の下部グラデーション色 (rgb)
     col_sky_low: vec4<f32>,
-    // 空の上部グラデーション色 (rgb)
     col_sky_high: vec4<f32>,
 };
 
 @group(0) @binding(0)
 var<uniform> u: CityUniform;
 
-struct VertexIn {
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv_meta: vec4<f32>,
-};
+const HEIGHT_W: f32 = 1.85;
 
-struct VertexOut {
-    @builtin(position) clip_position: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-    @location(1) world_normal: vec3<f32>,
-    @location(2) uv_meta: vec4<f32>,
-};
-
-fn hash21(p: vec2<f32>) -> f32 {
-    let q = fract(p * vec2<f32>(123.34, 456.21));
-    let r = q + dot(q, q + 45.32);
-    return fract(r.x * r.y);
+fn hash1(x: f32) -> f32 {
+    return fract(sin(x * 127.1 + 311.7) * 43758.5453);
 }
 
-fn luma_709(rgb: vec3<f32>) -> f32 {
-    return dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-// 背景の明度上限 (max_luma) を滑らかに適用し、前景モデルの視認性を保証する
-fn apply_max_luma(rgb: vec3<f32>, max_luma: f32) -> vec3<f32> {
-    let l = luma_709(rgb);
-    if (l <= max_luma || l <= 1e-5) {
-        return rgb;
-    }
-    let scale = max_luma / l;
-    return rgb * scale;
-}
-
-// 中央セーフゾーン（モデルが立つ中央下部）で強い光・スキャンフラッシュを穏やかに抑える係数 (0.45..1.0)
+// 中央セーフゾーン（モデルが立つ中央下部）の過度な発光を穏やかに抑える (0.42..1.0)
 fn safe_zone_damp(frag_xy: vec2<f32>) -> f32 {
     let uv = frag_xy / max(u.screen_cfg.xy, vec2<f32>(1.0, 1.0));
     let dx = (uv.x - 0.5) / 0.19;
@@ -69,165 +38,361 @@ fn safe_zone_damp(frag_xy: vec2<f32>) -> f32 {
     return mix(0.42, 1.0, smoothstep(0.35, 1.25, r2));
 }
 
-// スキャンライン波の強さ（ステージ中心から外周へ広がり、ビル壁面を駆け上がる）
-fn scan_wave_intensity(world_pos: vec3<f32>) -> f32 {
-    let radial = length(world_pos.xz) + max(world_pos.y, 0.0) * 1.85;
-    let diff = u.stage_fx.z - radial;
-    let width = 7.5 + 5.0 * u.stage_fx.x;
-    let front = exp(-(diff * diff) / (width * width));
-    let trail = select(0.0, exp(-diff / 28.0) * 0.38, diff > 0.0);
-    return clamp(front + trail, 0.0, 1.0);
+// ステージ中心から水平距離＋高さで駆け上がるスキャン距離
+fn scan_dist(p: vec3<f32>) -> f32 {
+    return length(p.xz) + HEIGHT_W * max(p.y, 0.0);
 }
 
-// フルスクリーン空グラデーション（深度なし背景パス）
-struct SkyOut {
-    @builtin(position) clip_position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
+// x = 前線 (シャープな白熱帯), y = 通った直後の余韻, z = 未走査領域の控えめさ
+fn scan_light(p: vec3<f32>) -> vec3<f32> {
+    let d = scan_dist(p);
+    let band = 8.0 + 5.5 * u.stage_fx.x;
+    let x = u.stage_fx.z - d;
+    var front = 0.0;
+    if (x < 0.0) {
+        front = exp(-(x * x) / (band * band * 0.045));
+    } else {
+        front = exp(-(x * x) / (band * band));
+    }
+    let wake = select(0.0, exp(-x / 32.0), x > 0.0);
+    let active_strength = 0.55 + 0.65 * u.stage_fx.x;
+    let base_lit = select(0.62, 1.0, x > 0.0);
+    return vec3<f32>(front * active_strength, wake * active_strength, base_lit);
+}
+
+// 遠景フォグ（街の端を暗闇に溶かす）
+fn distance_fog(p: vec3<f32>) -> f32 {
+    let dist = length(p - u.cam_time.xyz);
+    let k = max(dist - 42.0, 0.0) / 145.0;
+    return exp(-k * k * 1.5);
+}
+
+fn to_px(clip: vec4<f32>) -> vec2<f32> {
+    return (clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * u.screen_cfg.xy;
+}
+
+fn from_px(px: vec2<f32>, clip: vec4<f32>) -> vec4<f32> {
+    let ndc = (px / u.screen_cfg.xy - vec2<f32>(0.5)) * vec2<f32>(2.0, -2.0);
+    return vec4<f32>(ndc * clip.w, clip.z, clip.w);
+}
+
+// 線や点を面より少しカメラ側へ引き寄せて Z-fighting を防ぐ
+fn pull_toward_cam(p: vec3<f32>) -> vec3<f32> {
+    let v = u.cam_time.xyz - p;
+    let l = length(v);
+    return p + v / max(l, 1e-3) * min(0.05 + 0.004 * l, l * 0.45);
+}
+
+fn band_energy(spec_band: f32) -> f32 {
+    if (spec_band < 0.7) {
+        return u.audio_bands.y;
+    } else if (spec_band < 1.4) {
+        return u.audio_bands.z;
+    }
+    return u.audio_bands.w;
+}
+
+// ───────────────────────── 1. 建物の遮蔽面とステージ床 ─────────────────────────
+
+struct FaceIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv_meta: vec4<f32>,
+};
+
+struct FaceOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv_meta: vec4<f32>,
 };
 
 @vertex
-fn vs_sky(@builtin(vertex_index) idx: u32) -> SkyOut {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    let p = pos[idx];
-    var out: SkyOut;
-    out.clip_position = vec4<f32>(p, 0.9999, 1.0);
-    out.uv = p * 0.5 + 0.5;
-    return out;
-}
-
-@fragment
-fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
-    let y = clamp(in.uv.y, 0.0, 1.0);
-    let base_sky = mix(u.col_sky_low.rgb, u.col_sky_high.rgb, smoothstep(0.18, 0.92, y));
-    // 地平線付近にテーマ色の淡いライブグロー
-    let horizon = exp(-abs(y - 0.36) * 7.5);
-    let glow = mix(u.col_base.rgb, u.col_accent.rgb, 0.25 + 0.25 * u.screen_cfg.w)
-        * horizon
-        * (0.06 + 0.14 * u.stage_fx.x + 0.05 * u.stage_fx.y);
-    let rgb = apply_max_luma(base_sky + glow, u.screen_cfg.z * 0.55);
-    return vec4<f32>(rgb, 1.0);
-}
-
-@vertex
-fn vs_city(in: VertexIn) -> VertexOut {
-    var out: VertexOut;
-    out.clip_position = u.view_proj * vec4<f32>(in.position, 1.0);
-    out.world_pos = in.position;
-    out.world_normal = in.normal;
+fn vs_face(in: FaceIn) -> FaceOut {
+    var out: FaceOut;
+    out.pos = u.view_proj * vec4<f32>(in.position, 1.0);
+    out.world = in.position;
+    out.normal = in.normal;
     out.uv_meta = in.uv_meta;
     return out;
 }
 
 @fragment
-fn fs_city_solid(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     let mat = in.uv_meta.z;
-    let dist_cam = length(in.world_pos - u.cam_time.xyz);
-    let fog = smoothstep(55.0, 230.0, dist_cam);
-    let fog_col = u.col_sky_low.rgb * (1.1 + 0.5 * u.stage_fx.x);
-
-    // シルエットプレビュー（背景明度上限の影響を受けずモデル視認性を正確に再現）
-    if (mat > 2.5) {
-        let n = normalize(in.world_normal);
-        let view_dir = normalize(u.cam_time.xyz - in.world_pos);
-        let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 2.4);
-        let core = vec3<f32>(0.03, 0.04, 0.06);
-        let rim_col = mix(u.col_base.rgb, vec3<f32>(1.0), 0.55) * rim * 0.85;
-        return vec4<f32>(core + rim_col, 1.0);
-    }
-
-    let damp = safe_zone_damp(in.clip_position.xy);
-    let scan = scan_wave_intensity(in.world_pos);
+    let sl = scan_light(in.world);
+    let fog_k = distance_fog(in.world);
+    let damp = safe_zone_damp(in.pos.xy);
     let intensity = u.stage_fx.x;
-    let beat = u.stage_fx.y;
 
-    // ステージ帯・床面プレート (y = 0)
+    // ステージ床面プレート (y = 0)
     if (mat > 1.5) {
-        let r = length(in.world_pos.xz);
-        // ステージ帯の同心円接地感と微弱な反射光
-        let stage_disk = 1.0 - smoothstep(18.0, 27.0, r);
-        let center_shadow = smoothstep(1.2, 4.8, r);
-        let floor_base = mix(vec3<f32>(0.012, 0.016, 0.024), vec3<f32>(0.025, 0.038, 0.052), stage_disk);
-        let sheen = u.col_base.rgb * stage_disk * center_shadow * (0.04 + 0.08 * intensity);
-        let wave_glow = mix(u.col_base.rgb, u.col_accent.rgb, 0.25) * scan * (0.08 + 0.14 * intensity) * damp;
-        let col = mix(floor_base + sheen + wave_glow, fog_col, fog * 0.85);
-        return vec4<f32>(apply_max_luma(col, u.screen_cfg.z), 1.0);
+        let r = length(in.world.xz);
+        let stage_disk = 1.0 - smoothstep(18.0, 26.5, r);
+        let center_shadow = smoothstep(1.0, 5.2, r);
+        let floor_dark = vec3<f32>(0.004, 0.007, 0.013);
+        let sheen = mix(u.col_base.rgb, u.col_accent.rgb, 0.12)
+            * stage_disk
+            * center_shadow
+            * (0.025 + 0.065 * intensity);
+        let wave = mix(u.col_base.rgb, u.col_accent.rgb, 0.45)
+            * (sl.x * 0.14 + sl.y * 0.04)
+            * damp;
+        let col = mix(u.col_sky_high.rgb, floor_dark + sheen + wave, fog_k);
+        return vec4<f32>(col, 1.0);
     }
 
-    // 3D ビル本体（窓点灯＋スキャン波＋垂直グラデーション）
-    let n = normalize(in.world_normal);
-    // 頂点補間の微小誤差による窓のちらつきを防ぐためビル ID を整数量子化する
-    let seed = round(in.uv_meta.w * 100.0);
-    let wall_u = in.uv_meta.x;
-    let wall_v = in.uv_meta.y;
+    // ビル本体: 漆黒のモノリス遮蔽面＋走査光が当たった箇所のほのかな輪郭反射
+    let n = normalize(in.normal);
+    let shade = 0.65 + 0.35 * max(dot(n, normalize(vec3<f32>(0.3, 0.85, 0.45))), 0.0);
+    let accent_mix = in.uv_meta.w * 0.45;
+    let tint = mix(u.col_base.rgb, u.col_accent.rgb, accent_mix);
+    let dark_body = vec3<f32>(0.004, 0.006, 0.011) * shade;
+    let scan_wash = tint
+        * (0.012 + 0.032 * sl.y + (0.06 + 0.14 * intensity) * sl.x)
+        * damp;
+    let col = mix(u.col_sky_high.rgb, dark_body + scan_wash, fog_k);
+    return vec4<f32>(col, 1.0);
+}
 
-    // 暗い建築ベース（ビル同士が重なっても破綻しない立体感）
-    let shade = 0.52 + 0.48 * max(dot(n, normalize(vec3<f32>(0.3, 0.8, 0.5))), 0.0);
-    var col = vec3<f32>(0.014, 0.020, 0.032) * shade;
+// ───────────────────────── 2. スクリーン空間アンチエイリアス線分 ─────────────────────────
 
-    // 側面 (wall_v >= 0.0) のみ窓を描画
-    if (wall_v >= 0.0) {
-        let cell_w = 1.85;
-        let cell_h = 2.85;
-        let cell_id = floor(vec2<f32>(wall_u / cell_w, wall_v / cell_h));
-        let cell_uv = fract(vec2<f32>(wall_u / cell_w, wall_v / cell_h));
-        let in_win = step(0.16, cell_uv.x) * step(cell_uv.x, 0.84)
-            * step(0.28, cell_uv.y) * step(cell_uv.y, 0.78);
+struct LineOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) across: f32,
+    @location(2) half_w: f32,
+    @location(3) kind_layer: vec2<f32>,
+    @location(4) bld_meta: vec4<f32>,
+};
 
-        let rnd = hash21(cell_id + vec2<f32>(seed * 0.37, seed * 0.19));
-        let rnd2 = hash21(cell_id * 1.7 + vec2<f32>(seed * 0.13 + 7.0, seed * 0.29 + 3.0));
-        let flicker = 0.90 + 0.10 * sin(u.cam_time.w * (1.5 + rnd * 2.5) + rnd * 6.283);
-        // 曲構造連動の窓点灯率 (window_density)
-        let lit = step(1.0 - u.stage_fx.w, rnd) * in_win;
-        // 窓色は基調・アクセント・白の 3 色以内
-        let is_accent = step(0.84, rnd2);
-        let is_white = step(0.93, fract(rnd * 7.31 + rnd2));
-        var win_col = mix(u.col_base.rgb, u.col_accent.rgb, is_accent);
-        win_col = mix(win_col, vec3<f32>(0.96, 0.98, 1.0), is_white * (0.45 + 0.45 * u.screen_cfg.w));
+@vertex
+fn vs_line(
+    @builtin(vertex_index) vid: u32,
+    @location(0) a: vec4<f32>,
+    @location(1) b: vec4<f32>,
+    @location(2) c: vec4<f32>,
+) -> LineOut {
+    var o: LineOut;
+    let layer = a.w;
+    let kind = b.w;
+    let pa = pull_toward_cam(a.xyz);
+    let pb = pull_toward_cam(b.xyz);
+    var ca = u.view_proj * vec4<f32>(pa, 1.0);
+    var cb = u.view_proj * vec4<f32>(pb, 1.0);
 
-        let win_energy = (0.14 + 0.34 * intensity + 0.12 * beat) * flicker * damp;
-        col += win_col * lit * win_energy;
-
-        // スキャン波が通過する壁面を一瞬ハイライト
-        let scan_col = mix(u.col_base.rgb, vec3<f32>(1.0), 0.30 * u.screen_cfg.w);
-        col += scan_col * scan * (0.12 + 0.28 * intensity) * damp;
+    let near = 0.3;
+    if (ca.w < near && cb.w < near) {
+        o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return o;
+    }
+    var wa = pa;
+    var wb = pb;
+    if (ca.w < near) {
+        let k = (near - ca.w) / (cb.w - ca.w);
+        ca = mix(ca, cb, k);
+        wa = mix(pa, pb, k);
+    } else if (cb.w < near) {
+        let k = (near - cb.w) / (ca.w - cb.w);
+        cb = mix(cb, ca, k);
+        wb = mix(pb, pa, k);
     }
 
-    let final_rgb = mix(col, fog_col, fog * 0.78);
-    return vec4<f32>(apply_max_luma(final_rgb, u.screen_cfg.z), 1.0);
+    let sa = to_px(ca);
+    let sb = to_px(cb);
+    var dir = sb - sa;
+    let len = length(dir);
+    dir = select(vec2<f32>(1.0, 0.0), dir / max(len, 1e-4), len > 1e-4);
+    let nrm = vec2<f32>(-dir.y, dir.x);
+
+    // 種類ごとのスクリーン太さ (px)
+    var wpx = 0.72;
+    if (kind < 0.5) {
+        wpx = 0.90; // ビル稜線
+    } else if (kind < 1.5) {
+        wpx = 0.48; // 階層ワイヤーフレーム
+    } else if (kind < 2.5) {
+        wpx = 0.62; // 道路縁石・破線
+    } else if (kind < 3.5) {
+        wpx = 0.72; // 線路・枕木
+    } else if (kind < 4.5) {
+        wpx = 0.42; // 地図格子
+    } else if (kind < 5.5) {
+        wpx = 0.80; // 電車
+    } else {
+        wpx = 0.78; // ステージ接地リング
+    }
+
+    let hw = wpx + 0.65;
+    var corner = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
+    );
+    let q = corner[vid];
+    let ext = dir * (hw * (q.x * 2.0 - 1.0));
+    let px = mix(sa, sb, q.x) + nrm * q.y * (hw + 1.0) + ext;
+    let clip = mix(ca, cb, q.x);
+
+    o.pos = from_px(px, clip);
+    o.world = mix(wa, wb, q.x);
+    o.across = q.y * (hw + 1.0);
+    o.half_w = hw;
+    o.kind_layer = vec2<f32>(kind, layer);
+    o.bld_meta = c;
+    return o;
 }
 
 @fragment
-fn fs_city_line(in: VertexOut) -> @location(0) vec4<f32> {
-    let mat = in.uv_meta.z;
-    let seed = in.uv_meta.w;
-    let dist_cam = length(in.world_pos - u.cam_time.xyz);
-    let fog = smoothstep(65.0, 220.0, dist_cam);
-    let damp = safe_zone_damp(in.clip_position.xy);
-    let scan = scan_wave_intensity(in.world_pos);
-    let intensity = u.stage_fx.x;
-    let beat = u.stage_fx.y;
-
-    var line_col = mix(u.col_base.rgb, u.col_accent.rgb, step(0.75, fract(seed * 7.13)));
-    var brightness = 0.0;
-
-    if (mat > 1.5) {
-        // ステージ帯リング・床面グリッド線
-        let r = length(in.world_pos.xz);
-        let on_stage = 1.0 - smoothstep(18.0, 26.0, r);
-        brightness = (0.12 + 0.24 * seed) * (0.55 + 0.45 * intensity) + scan * 0.35;
-        brightness *= mix(0.65, 1.25, on_stage);
-    } else {
-        // ビル稜線・ネオンリブ
-        brightness = (0.18 + 0.34 * intensity + 0.18 * beat + 0.42 * scan) * damp;
-        if (u.screen_cfg.w > 0.5) {
-            line_col = mix(line_col, vec3<f32>(1.0), 0.22 * scan);
-        }
+fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
+    let aa = clamp(in.half_w - abs(in.across) + 0.5, 0.0, 1.0);
+    if (aa < 0.01) {
+        discard;
     }
 
-    let rgb = mix(line_col * brightness, u.col_sky_low.rgb, fog * 0.85);
-    return vec4<f32>(apply_max_luma(rgb, u.screen_cfg.z), 1.0);
+    let kind = in.kind_layer.x;
+    let intensity = u.stage_fx.x;
+    let beat = u.stage_fx.y;
+    let downbeat = u.audio_bands.x;
+    let is_final = u.screen_cfg.w;
+    let sl = scan_light(in.world);
+    let damp = safe_zone_damp(in.pos.xy);
+    let fog_k = distance_fog(in.world);
+
+    var base = 0.35;
+    if (kind < 0.5) {
+        base = 0.65;
+    } else if (kind < 1.5) {
+        base = 0.26;
+    } else if (kind < 2.5) {
+        base = 0.36;
+    } else if (kind < 3.5) {
+        base = 0.48;
+    } else if (kind < 4.5) {
+        base = 0.11;
+    } else if (kind < 5.5) {
+        base = 0.85;
+    } else {
+        base = 0.78;
+    }
+
+    // 中央ステージ円内では道路・格子線を滑らかに減衰してステージリングを際立たせる
+    var plaza_mask = 1.0;
+    if (kind > 1.5 && kind < 4.5) {
+        plaza_mask = smoothstep(18.0, 24.5, length(in.world.xz));
+    }
+
+    let accent_flag = in.bld_meta.z;
+    var wire_col = mix(u.col_base.rgb, u.col_accent.rgb, accent_flag * 0.85);
+    if (kind > 5.5) {
+        wire_col = mix(u.col_base.rgb, u.col_accent.rgb, accent_flag * 0.9);
+    }
+
+    let b_energy = band_energy(in.bld_meta.y);
+    let pulse_gain = 0.72 + 0.75 * intensity + 0.25 * beat + 0.25 * b_energy * intensity;
+    var col = wire_col * base * (sl.z + 0.95 * sl.y) * pulse_gain;
+
+    // 電車は走査が無くても車内の明かりで見える
+    if (kind > 4.5 && kind < 5.5) {
+        col = col + mix(u.col_base.rgb, vec3<f32>(1.0, 0.95, 0.85), 0.55) * 0.45;
+    }
+
+    // ビート／ダウンビートの屋上・稜線ストロボ
+    if (kind < 0.5 && beat > 0.05) {
+        let top_h = smoothstep(in.bld_meta.x * 0.65, max(in.bld_meta.x, 1.0), in.world.y);
+        let strobe = (beat * 0.5 + downbeat * 0.5) * intensity;
+        col = col + vec3<f32>(0.92, 0.97, 1.0) * strobe * (0.20 + 0.90 * top_h) * base;
+    }
+
+    // スキャンライン前線: アクセント色の鮮烈な光帯＋白熱芯
+    let front_power = sl.x * (0.95 + 0.75 * intensity + 0.45 * beat + 0.4 * is_final);
+    col = col + u.col_accent.rgb * front_power * (1.2 + 1.1 * base);
+    col = col + vec3<f32>(1.0, 0.96, 0.92) * pow(sl.x, 5.0) * (1.2 + 1.4 * intensity) * base;
+
+    return vec4<f32>(col * aa * fog_k * damp * plaza_mask, 0.0);
+}
+
+// ───────────────────────── 3. スパークル粒子 & 都市交通 ─────────────────────────
+
+struct PointOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) col: vec3<f32>,
+};
+
+@vertex
+fn vs_point(
+    @builtin(vertex_index) vid: u32,
+    @location(0) p: vec4<f32>,
+    @location(1) v: vec4<f32>,
+) -> PointOut {
+    var o: PointOut;
+    o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    let kind = p.w;
+    let t = u.cam_time.w;
+    let intensity = u.stage_fx.x;
+    let beat = u.stage_fx.y;
+    let density = u.stage_fx.w;
+    var world = p.xyz;
+    var size = 1.65;
+    var col = vec3<f32>(0.0);
+
+    if (kind > 1.5 && kind < 3.5) {
+        // 道路沿いを往復する歩行者と車
+        let ph = fract(v.w + t * v.z);
+        let k = 1.0 - abs(ph * 2.0 - 1.0);
+        world = vec3<f32>(mix(p.x, v.x, k), p.y, mix(p.z, v.y, k));
+        let sl = scan_light(world);
+        let is_car = kind > 2.5;
+        let car_col = mix(u.col_accent.rgb, vec3<f32>(1.0, 0.92, 0.80), 0.35);
+        let ped_col = mix(u.col_base.rgb, vec3<f32>(0.90, 0.96, 1.0), 0.45);
+        col = select(ped_col * 0.65, car_col * 1.15, is_car)
+            * (0.55 + 0.85 * sl.y + 0.55 * intensity);
+        size = select(1.25, 2.15, is_car);
+    } else {
+        // 壁面・屋上・路面: 走査の余韻と曲強度に応じて明滅するライダースパークル粒子
+        let sl = scan_light(world);
+        let tick = floor(t * 10.0);
+        let keep = hash1(v.z * 733.0 + tick * 1.37);
+        let wake_amt = sl.y * (0.65 + 0.55 * intensity);
+        let thresh = clamp(0.06 + 0.24 * density + 0.48 * wake_amt, 0.0, 0.92);
+        if (keep > thresh) {
+            return o;
+        }
+        let hot = mix(
+            u.col_base.rgb * 1.3,
+            mix(u.col_accent.rgb * 1.6, vec3<f32>(1.0, 0.96, 0.90) * 1.8, sl.x),
+            hash1(v.z * 19.0 + tick * 0.5),
+        );
+        let amp = (0.35 + 0.65 * intensity + 0.45 * wake_amt) * (0.7 + 0.3 * beat);
+        col = hot * amp;
+        size = 1.15 + 1.45 * wake_amt + 0.45 * intensity;
+    }
+
+    let pulled = pull_toward_cam(world);
+    let clip = u.view_proj * vec4<f32>(pulled, 1.0);
+    if (clip.w < 0.3) {
+        return o;
+    }
+
+    var corner = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    let q = corner[vid];
+    let px = to_px(clip) + q * (size + 1.0);
+    o.pos = from_px(px, clip);
+    o.local = q * (size + 1.0) / max(size, 0.5);
+    let damp = safe_zone_damp(px);
+    o.col = col * distance_fog(world) * damp;
+    return o;
+}
+
+@fragment
+fn fs_point(in: PointOut) -> @location(0) vec4<f32> {
+    let r = length(in.local);
+    let a = clamp(1.35 - r, 0.0, 1.0);
+    if (a < 0.01) {
+        discard;
+    }
+    return vec4<f32>(in.col * (a * a), 0.0);
 }

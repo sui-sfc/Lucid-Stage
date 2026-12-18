@@ -240,10 +240,10 @@ impl LyricWallRenderer {
         let facade = select_lyric_facade(facades, camera, width, height);
 
         // 確からしさが低い行はサイズも小さく抑える（仕様書 4 節）
-        let conf_scale = 0.68 + 0.32 * lyric.confidence.clamp(0.0, 1.0);
+        let conf_scale = 0.65 + 0.35 * lyric.confidence.clamp(0.0, 1.0);
         let hw = facade.width * 0.5 * conf_scale;
         let hh = (facade.width * 0.25 * 0.5).min(facade.height * 0.5) * conf_scale;
-        let p_center = facade.center + facade.normal * 0.20;
+        let p_center = facade.center + facade.normal * 0.45;
 
         let tl = p_center - facade.right * hw + facade.up * hh;
         let tr = p_center + facade.right * hw + facade.up * hh;
@@ -298,18 +298,18 @@ impl LyricWallRenderer {
 
         let char_len = text.chars().count();
         let font_size = if char_len > 28 {
-            48.0
+            64.0
         } else if char_len > 18 {
-            62.0
+            86.0
         } else {
-            76.0
+            112.0
         };
-        let line_height = font_size * 1.32;
+        let line_height = font_size * 1.28;
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
         buffer.set_size(
             &mut self.font_system,
-            Some((TEX_W - 64) as f32),
-            Some((TEX_H - 32) as f32),
+            Some((TEX_W - 24) as f32),
+            Some((TEX_H - 16) as f32),
         );
 
         let attrs = Attrs::new()
@@ -324,8 +324,8 @@ impl LyricWallRenderer {
         // 垂直方向センタリング
         let num_runs = buffer.layout_runs().count().max(1) as f32;
         let total_h = num_runs * line_height;
-        let y_offset = (((TEX_H as f32) - total_h) * 0.5).max(12.0) as i32;
-        let x_offset = 32i32;
+        let y_offset = (((TEX_H as f32) - total_h) * 0.5).max(8.0) as i32;
+        let x_offset = 12i32;
 
         let white = Color::rgb(255, 255, 255);
         buffer.draw(
