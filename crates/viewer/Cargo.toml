@@ -1,0 +1,17 @@
+[package]
+name = "lucid-stage"
+description = "MMD camera VMD verification viewer, PNG sequence renderer, and Test A-E fixture generator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vmd-core = { path = "../vmd-core" }
+camera-engine = { path = "../camera-engine" }
+renderer = { path = "../renderer" }
+glam.workspace = true
+pollster.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true
+winit.workspace = true
