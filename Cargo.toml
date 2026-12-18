@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/vmd-core",
     "crates/camera-engine",
+    "crates/model-engine",
+    "crates/stage-director",
     "crates/renderer",
     "crates/viewer",
 ]
@@ -14,14 +16,15 @@ license = "MIT"
 
 [workspace.dependencies]
 thiserror = "2"
+encoding_rs = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-glam = "0.30"
+glam = { version = "0.30", features = ["bytemuck"] }
 wgpu = "30"
 winit = "0.30"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 naga = { version = "30", features = ["wgsl-in"] }
 
 [profile.release]

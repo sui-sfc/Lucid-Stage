@@ -3,3 +3,5 @@
 *.pdb
 output/
 *.png
+.lucid-stage-cache/
+stage-demo/

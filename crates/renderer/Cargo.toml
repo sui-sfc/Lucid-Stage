@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 camera-engine = { path = "../camera-engine" }
+model-engine = { path = "../model-engine" }
+ab_glyph = "0.2"
 bytemuck.workspace = true
 glam.workspace = true
 image.workspace = true

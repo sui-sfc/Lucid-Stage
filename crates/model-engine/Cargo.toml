@@ -1,0 +1,14 @@
+[package]
+name = "model-engine"
+description = "PMX 2.0/2.1 model parser, VMD bone/morph motion parser, and skeleton pose evaluation (FK / IK / append / morph / simple physics)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+camera-engine = { path = "../camera-engine" }
+vmd-core = { path = "../vmd-core" }
+encoding_rs.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

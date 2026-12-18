@@ -5,12 +5,15 @@
 pub mod capture;
 pub mod geometry;
 pub mod scene;
+pub mod stage;
 
 use std::path::PathBuf;
 use thiserror::Error;
 
 pub use capture::{OFFSCREEN_COLOR_FORMAT, OffscreenPngRenderer, frame_png_path};
-pub use geometry::{DebugSceneGeometry, REFERENCE_POINTS_MMD, SceneVertex, build_target_marker_lines};
+pub use geometry::{
+    DebugSceneGeometry, REFERENCE_POINTS_MMD, SceneVertex, build_target_marker_lines,
+};
 pub use scene::{CLEAR_COLOR, DEPTH_FORMAT, SceneRenderer};
 
 /// レンダリングおよび PNG 保存エラー。
@@ -41,6 +44,30 @@ mod tests {
         validator
             .validate(&module)
             .expect("scene.wgsl validation failed");
+    }
+
+    #[test]
+    fn stage_shaders_validate_with_naga() {
+        let common = include_str!("shaders/stage/common.wgsl");
+        let post = include_str!("shaders/stage/post.wgsl");
+        let encode = "fn encode_out(c: vec3<f32>) -> vec3<f32> { return c; }";
+        let sources = [
+            format!("{common}\n{}", include_str!("shaders/stage/model.wgsl")),
+            format!("{common}\n{}", include_str!("shaders/stage/city.wgsl")),
+            format!("{common}\n{}", include_str!("shaders/stage/lyric.wgsl")),
+            format!("{encode}\n{post}"),
+            include_str!("shaders/stage/nv12.wgsl").to_string(),
+        ];
+        for src in sources {
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .expect("stage shader validation failed");
+        }
     }
 
     #[test]
