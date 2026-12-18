@@ -1,5 +1,6 @@
 //! Camera Engine: MMD カメラ補間・時間軸管理・座標変換・カメラ姿勢復元・投影行列構築。
 
+pub mod auto_camera;
 pub mod bezier;
 pub mod coordinate;
 pub mod evaluator;
@@ -9,6 +10,10 @@ pub mod timeline;
 use glam::Mat4;
 use vmd_core::VmdCameraMotion;
 
+pub use auto_camera::{
+    AutoCameraConfig, KeyframeAdjustment, RoundtripReport, SMOOTH_CAMERA_INTERPOLATION,
+    apply_manual_adjustments, generate_auto_camera, verify_vmd_roundtrip,
+};
 pub use bezier::eval_mmd_bezier;
 pub use coordinate::{
     CameraState, CoordinateConverter, MmdCameraConvention, MmdRestoredCamera,
