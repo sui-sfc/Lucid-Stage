@@ -153,4 +153,72 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn scan_waves_propagate_past_screen_without_early_cutoff() {
+        let score = StageScore {
+            version: STAGE_SCORE_VERSION,
+            title: "wave-test".to_string(),
+            duration: 10.0,
+            bpm: 120.0,
+            beats: vec![
+                Beat {
+                    t: 0.0,
+                    strength: 1.0,
+                    downbeat: true,
+                },
+                Beat {
+                    t: 2.0,
+                    strength: 1.0,
+                    downbeat: true,
+                },
+            ],
+            sections: vec![Section {
+                start: 0.0,
+                end: 10.0,
+                kind: SectionKind::Chorus,
+                energy: 0.95,
+                confidence: 1.0,
+                is_final_chorus: true,
+                budget_cap: 1.0,
+            }],
+            envelope: AudioEnvelope {
+                fps: 10.0,
+                energy: vec![240; 100],
+                low: vec![240; 100],
+                mid: vec![220; 100],
+                high: vec![200; 100],
+                onset: vec![180; 100],
+            },
+            lyrics: Vec::new(),
+        };
+
+        let cue_before_db = score.evaluate_cue(1.9);
+        assert!(cue_before_db.scan_radii[0] > 350.0);
+        assert_eq!(cue_before_db.scan_radius, cue_before_db.scan_radii[0]);
+
+        // 新しいダウンビート (t=2.0) で slot 0 が発射されても、先行波は slot 1 で進み続ける
+        let cue_after_db = score.evaluate_cue(2.2);
+        assert!(cue_after_db.scan_radii[0] < 60.0);
+        assert!(cue_after_db.scan_strengths[0] > 0.9);
+        assert!(
+            cue_after_db.scan_radii[1] > 400.0 && cue_after_db.scan_radii[1] <= 460.0,
+            "expected slot 1 between 400 and 460, got {}",
+            cue_after_db.scan_radii[1]
+        );
+        assert!(
+            cue_after_db.scan_strengths[1] > 0.9,
+            "expected full strength up to 460, got {}",
+            cue_after_db.scan_strengths[1]
+        );
+
+        // フェード区間 (460..600) では滑らかに減衰し、600 以上で 0.0 になる
+        let cue_fading = score.evaluate_cue(2.7);
+        assert!(cue_fading.scan_radii[1] > 460.0 && cue_fading.scan_radii[1] < 600.0);
+        assert!(cue_fading.scan_strengths[1] > 0.0 && cue_fading.scan_strengths[1] < 1.0);
+
+        let cue_finished = score.evaluate_cue(3.15);
+        assert!(cue_finished.scan_radii[1] >= 600.0);
+        assert_eq!(cue_finished.scan_strengths[1], 0.0);
+    }
 }

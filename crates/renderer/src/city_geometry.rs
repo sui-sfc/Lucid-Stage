@@ -10,14 +10,14 @@ use bytemuck::{Pod, Zeroable};
 use camera_engine::{CoordinateConverter, EvaluatedCamera, project_world_to_screen};
 use glam::Vec3;
 
-/// MMD ワールドスケールでの都市半幅 (`[-128, +128]`)。
-pub const CITY_WORLD_EXTENT: f32 = 128.0;
+/// MMD ワールドスケールでの都市半幅 (`[-168, +168]`)。
+pub const CITY_WORLD_EXTENT: f32 = 168.0;
 /// 中央ステージ広場のクリア半径（MMD 単位）。ビルや線路を置かず前景モデルの空間を確保する。
 pub const STAGE_CLEAR_RADIUS: f32 = 24.5;
 /// 静的パーティクル（壁面・屋上・路面）の上限数。
 const MAX_STATIC_POINTS: usize = 18_000;
 /// 通りを行き来する歩行者・車のエージェント数。
-const AGENT_COUNT: usize = 550;
+const AGENT_COUNT: usize = 600;
 
 pub const MAT_BUILDING: f32 = 0.0;
 pub const MAT_STAGE_FLOOR: f32 = 2.0;
@@ -314,11 +314,11 @@ impl ScanCityGeometry {
                 .any(|q| (q[0] - p[0]).abs() < r && (q[1] - p[1]).abs() < r)
         };
 
-        // 5. 高層ビルが密集する 6 つのガウス中心クラスター（中央ステージ外周リング）
-        let clusters: Vec<([f32; 2], f32, f32)> = (0..6)
+        // 5. 高層ビルが密集する 8 つのガウス中心クラスター（中央ステージ外周リング〜遠景地平線）
+        let clusters: Vec<([f32; 2], f32, f32)> = (0..8)
             .map(|k| {
-                let ang = (k as f32) / 6.0 * std::f32::consts::TAU + rng.range(-0.35, 0.35);
-                let rad = rng.range(42.0, 105.0);
+                let ang = (k as f32) / 8.0 * std::f32::consts::TAU + rng.range(-0.30, 0.30);
+                let rad = rng.range(42.0, 145.0);
                 let center = [ang.cos() * rad, ang.sin() * rad];
                 let spread = rng.range(22.0, 38.0);
                 let weight = rng.range(0.85, 1.45);
@@ -393,7 +393,7 @@ impl ScanCityGeometry {
                             + if r > 0.98 { 22.0 } else { 0.0 };
                         // 遠景の超高層感を保ちつつ極端な切れ目を防ぐ
                         let radial = (center[0] * center[0] + center[1] * center[1]).sqrt();
-                        if radial > 112.0 {
+                        if radial > 148.0 {
                             h *= 0.72;
                         }
                         h = h.clamp(4.0, 110.0);
@@ -858,7 +858,7 @@ fn build_street_axis(rng: &mut Rng) -> Vec<f32> {
     let mut v = vec![-CITY_WORLD_EXTENT];
     let mut x = -CITY_WORLD_EXTENT;
     loop {
-        x += rng.range(14.5, 25.0);
+        x += rng.range(16.5, 28.0);
         if x > CITY_WORLD_EXTENT - 10.0 {
             break;
         }
@@ -894,7 +894,7 @@ fn rail_curve(ri: usize, s: f32, rp: [f32; 4]) -> [f32; 2] {
 }
 
 fn build_stage_floor_and_rings(faces: &mut Vec<CityVertex>, segs: &mut Vec<CitySeg>) {
-    let ext = 240.0_f32;
+    let ext = 340.0_f32;
     let corners_mmd = [
         Vec3::new(-ext, 0.0, -ext),
         Vec3::new(ext, 0.0, -ext),

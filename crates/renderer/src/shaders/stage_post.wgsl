@@ -87,11 +87,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let bloom_total = b_tight * 0.72 + b_wide * 0.62 + anamorphic * (0.30 + 0.45 * intensity);
     col = col + bloom_total * bloom_strength * (0.85 + 0.25 * beat + 0.25 * is_final);
 
-    // 控えめなビネット
+    // 控えめなビネット（画面外縁の走査光を暗く潰さない範囲で留める）
     let aspect = res.x / res.y;
     let p_aspect = from_c * vec2<f32>(aspect, 1.0) * 2.0;
-    let vig = smoothstep(2.15, 0.45, length(p_aspect));
-    col = col * mix(0.55, 1.0, vig);
+    let vig = smoothstep(2.75, 1.05, length(p_aspect));
+    col = col * mix(0.84, 1.0, vig);
 
     // ACES フィルミックトーンマップ + 微細フィルムグレイン
     col = tonemap_aces(col * 1.12);

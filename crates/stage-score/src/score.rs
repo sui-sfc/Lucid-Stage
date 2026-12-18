@@ -138,8 +138,12 @@ pub struct StageCue {
     pub beat_pulse: f32,
     /// 小節頭（ダウンビート）パルス (`0.0..=1.0`)。
     pub downbeat_pulse: f32,
-    /// スキャンライン波の距離（MMD ワールド単位）。
+    /// 先頭スキャンライン波の距離（MMD ワールド単位）。後方互換のため保持。
     pub scan_radius: f32,
+    /// 直近4つのダウンビートから発射された並走スキャン波の半径（MMD ワールド単位）。
+    pub scan_radii: [f32; 4],
+    /// 各並走スキャン波の現在強度（クライマックス予算・距離フェード適用後）。
+    pub scan_strengths: [f32; 4],
     /// 窓の点灯率 (`0.0..=1.0`)。
     pub window_density: f32,
     /// 帯域エネルギー `[low, mid, high]`。
@@ -249,21 +253,15 @@ impl StageScore {
         };
 
         // 直近のビート・ダウンビートからの経過時間から減衰パルスを計算
-        let (beat_pulse, downbeat_pulse, scan_age) = self.beat_pulses_at(t);
+        let (beat_pulse, downbeat_pulse, _scan_age) = self.beat_pulses_at(t);
 
         // クライマックス予算制: セクション上限 budget_cap を決して超えない強度に抑える
         let raw_drive = (0.50 * sec_energy + 0.35 * env_energy + 0.15 * onset).clamp(0.0, 1.0);
         let intensity = (raw_drive * budget_cap + 0.18 * beat_pulse * budget_cap).min(budget_cap);
 
-        // スキャン波はダウンビートごとにステージ中心から外周ビル群へ駆け上がる
-        let scan_speed = match section_kind {
-            SectionKind::Chorus if is_final_chorus => 62.0,
-            SectionKind::Chorus => 52.0,
-            SectionKind::Build => 46.0,
-            SectionKind::Break | SectionKind::Intro | SectionKind::Outro => 30.0,
-            _ => 40.0,
-        };
-        let scan_radius = (scan_age as f32) * scan_speed;
+        // 並走スキャン波: ダウンビート発射後もリセットせず画面外まで走り抜ける
+        let (scan_radii, scan_strengths) = self.scan_waves_at(t);
+        let scan_radius = scan_radii[0];
 
         // 窓の点灯率もセクション構造と予算に連動（サビで増光、間奏で減光）
         let window_density = match section_kind {
@@ -282,10 +280,83 @@ impl StageScore {
             beat_pulse: (beat_pulse * budget_cap).clamp(0.0, 1.0),
             downbeat_pulse: (downbeat_pulse * budget_cap).clamp(0.0, 1.0),
             scan_radius,
+            scan_radii,
+            scan_strengths,
             window_density: window_density.clamp(0.05, 0.95),
             bands: [low, mid, high],
             active_lyric: self.lyric_at(t),
         }
+    }
+
+    fn scan_speed_for(kind: SectionKind, is_final_chorus: bool) -> f32 {
+        match kind {
+            SectionKind::Chorus if is_final_chorus => 195.0,
+            SectionKind::Chorus => 175.0,
+            SectionKind::Build => 155.0,
+            SectionKind::Break | SectionKind::Intro | SectionKind::Outro => 120.0,
+            _ => 140.0,
+        }
+    }
+
+    /// 直近4つのダウンビートから発射された並走スキャン波の半径・強度を計算する。
+    /// 新しい小節が来ても先行波はリセットせず、画面外 (`SCAN_FADE_START..SCAN_FADE_END`) まで駆け抜けさせる。
+    fn scan_waves_at(&self, t: f64) -> ([f32; 4], [f32; 4]) {
+        const SCAN_FADE_START: f32 = 460.0;
+        const SCAN_FADE_END: f32 = 600.0;
+
+        let mut radii = [0.0_f32; 4];
+        let mut strengths = [0.0_f32; 4];
+        let mut launches: [(f64, f32); 4] = [(0.0, 0.0); 4];
+        let mut count = 0usize;
+
+        let has_downbeats = self.beats.iter().any(|b| b.downbeat);
+        if has_downbeats {
+            let idx = self.beats.partition_point(|b| b.t <= t);
+            for b in self.beats[..idx].iter().rev() {
+                if b.downbeat {
+                    launches[count] = (b.t, b.strength);
+                    count += 1;
+                    if count == 4 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let k_max = (t / 2.0).floor() as i64;
+            for slot in 0..4 {
+                let k = k_max - (slot as i64);
+                if k < 0 {
+                    break;
+                }
+                launches[count] = ((k as f64) * 2.0, 1.0);
+                count += 1;
+            }
+        }
+
+        for slot in 0..count {
+            let (t_launch, beat_strength) = launches[slot];
+            let age = (t - t_launch).max(0.0) as f32;
+            let (sec_kind, is_final, budget_cap) = match self.section_at(t_launch) {
+                Some(s) => (s.kind, s.is_final_chorus, s.budget_cap),
+                None => (SectionKind::Verse, false, 0.5),
+            };
+            let speed = Self::scan_speed_for(sec_kind, is_final);
+            let r = age * speed;
+            radii[slot] = r;
+
+            let fade = if r <= SCAN_FADE_START {
+                1.0
+            } else if r >= SCAN_FADE_END {
+                0.0
+            } else {
+                let u = (r - SCAN_FADE_START) / (SCAN_FADE_END - SCAN_FADE_START);
+                1.0 - u * u * (3.0 - 2.0 * u)
+            };
+            let beat_strength_factor = beat_strength.clamp(0.45, 1.0);
+            strengths[slot] = (budget_cap * beat_strength_factor * fade).clamp(0.0, 1.0);
+        }
+
+        (radii, strengths)
     }
 
     fn beat_pulses_at(&self, t: f64) -> (f32, f32, f64) {

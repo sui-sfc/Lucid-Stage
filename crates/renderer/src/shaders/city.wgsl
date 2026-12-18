@@ -14,6 +14,9 @@ struct CityUniform {
     screen_cfg: vec4<f32>,
     // x = downbeat_pulse, y = low_band, z = mid_band, w = high_band
     audio_bands: vec4<f32>,
+    // 直近4つの並走スキャン波の半径・強度
+    scan_radii: vec4<f32>,
+    scan_strengths: vec4<f32>,
     col_base: vec4<f32>,
     col_accent: vec4<f32>,
     col_sky_low: vec4<f32>,
@@ -23,7 +26,7 @@ struct CityUniform {
 @group(0) @binding(0)
 var<uniform> u: CityUniform;
 
-const HEIGHT_W: f32 = 1.85;
+const HEIGHT_W: f32 = 1.45;
 
 fn hash1(x: f32) -> f32 {
     return fract(sin(x * 127.1 + 311.7) * 43758.5453);
@@ -43,28 +46,36 @@ fn scan_dist(p: vec3<f32>) -> f32 {
     return length(p.xz) + HEIGHT_W * max(p.y, 0.0);
 }
 
-// x = 前線 (シャープな白熱帯), y = 通った直後の余韻, z = 未走査領域の控えめさ
+// x = 前線 (シャープな白熱帯), y = 通った直後の余韻, z = ベース定常輝度 (リセットによる段差を無くすため連続値)
 fn scan_light(p: vec3<f32>) -> vec3<f32> {
     let d = scan_dist(p);
-    let band = 8.0 + 5.5 * u.stage_fx.x;
-    let x = u.stage_fx.z - d;
+    let band = 10.0 + 7.0 * u.stage_fx.x;
     var front = 0.0;
-    if (x < 0.0) {
-        front = exp(-(x * x) / (band * band * 0.045));
-    } else {
-        front = exp(-(x * x) / (band * band));
+    var wake = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let s = u.scan_strengths[i];
+        if (s > 0.0005) {
+            let x = u.scan_radii[i] - d;
+            var f_i = 0.0;
+            if (x < 0.0) {
+                f_i = exp(-(x * x) / (band * band * 0.055));
+            } else {
+                f_i = exp(-(x * x) / (band * band));
+            }
+            let w_i = select(0.0, exp(-x / 48.0), x > 0.0);
+            let strength = s * (1.25 - 0.25 * s) * (0.85 + 0.45 * u.stage_fx.x);
+            front = max(front, f_i * strength);
+            wake = max(wake, w_i * strength);
+        }
     }
-    let wake = select(0.0, exp(-x / 32.0), x > 0.0);
-    let active_strength = 0.55 + 0.65 * u.stage_fx.x;
-    let base_lit = select(0.62, 1.0, x > 0.0);
-    return vec3<f32>(front * active_strength, wake * active_strength, base_lit);
+    return vec3<f32>(front, wake, 0.78);
 }
 
-// 遠景フォグ（街の端を暗闇に溶かす）
+// 遠景フォグ（地平線外まで光波が届くよう減衰距離を拡大）
 fn distance_fog(p: vec3<f32>) -> f32 {
     let dist = length(p - u.cam_time.xyz);
-    let k = max(dist - 42.0, 0.0) / 145.0;
-    return exp(-k * k * 1.5);
+    let k = max(dist - 65.0, 0.0) / 235.0;
+    return exp(-k * k * 1.15);
 }
 
 fn to_px(clip: vec4<f32>) -> vec2<f32> {
@@ -122,23 +133,24 @@ fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     let mat = in.uv_meta.z;
     let sl = scan_light(in.world);
     let fog_k = distance_fog(in.world);
+    let wave_fog = mix(fog_k, max(fog_k, 0.50), clamp(sl.x, 0.0, 1.0) * 0.7);
     let damp = safe_zone_damp(in.pos.xy);
     let intensity = u.stage_fx.x;
 
     // ステージ床面プレート (y = 0)
     if (mat > 1.5) {
         let r = length(in.world.xz);
-        let stage_disk = 1.0 - smoothstep(18.0, 26.5, r);
+        let floor_grad = exp(-r / 75.0) * 0.70 + 0.14;
         let center_shadow = smoothstep(1.0, 5.2, r);
         let floor_dark = vec3<f32>(0.004, 0.007, 0.013);
         let sheen = mix(u.col_base.rgb, u.col_accent.rgb, 0.12)
-            * stage_disk
+            * floor_grad
             * center_shadow
             * (0.025 + 0.065 * intensity);
         let wave = mix(u.col_base.rgb, u.col_accent.rgb, 0.45)
-            * (sl.x * 0.14 + sl.y * 0.04)
+            * (sl.x * 0.26 + sl.y * 0.085)
             * damp;
-        let col = mix(u.col_sky_high.rgb, floor_dark + sheen + wave, fog_k);
+        let col = mix(u.col_sky_high.rgb, floor_dark + sheen + wave, wave_fog);
         return vec4<f32>(col, 1.0);
     }
 
@@ -151,7 +163,7 @@ fn fs_face(in: FaceOut) -> @location(0) vec4<f32> {
     let scan_wash = tint
         * (0.012 + 0.032 * sl.y + (0.06 + 0.14 * intensity) * sl.x)
         * damp;
-    let col = mix(u.col_sky_high.rgb, dark_body + scan_wash, fog_k);
+    let col = mix(u.col_sky_high.rgb, dark_body + scan_wash, wave_fog);
     return vec4<f32>(col, 1.0);
 }
 
@@ -308,7 +320,8 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     col = col + u.col_accent.rgb * front_power * (1.2 + 1.1 * base);
     col = col + vec3<f32>(1.0, 0.96, 0.92) * pow(sl.x, 5.0) * (1.2 + 1.4 * intensity) * base;
 
-    return vec4<f32>(col * aa * fog_k * damp * plaza_mask, 0.0);
+    let wave_fog = mix(fog_k, max(fog_k, 0.50), clamp(sl.x, 0.0, 1.0) * 0.7);
+    return vec4<f32>(col * aa * wave_fog * damp * plaza_mask, 0.0);
 }
 
 // ───────────────────────── 3. スパークル粒子 & 都市交通 ─────────────────────────
