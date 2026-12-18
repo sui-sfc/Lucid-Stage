@@ -1,6 +1,6 @@
 [package]
 name = "renderer"
-description = "wgpu/WGSL debug scene renderer and offscreen PNG frame capture for MMD camera verification"
+description = "wgpu/WGSL SCAN CITY 3D background renderer, building-side lyrics, silhouette preview, PNG capture, and MP4 export"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,12 +9,17 @@ license.workspace = true
 camera-engine = { path = "../camera-engine" }
 model-engine = { path = "../model-engine" }
 ab_glyph = "0.2"
+stage-score = { path = "../stage-score" }
 bytemuck.workspace = true
+cosmic-text.workspace = true
 glam.workspace = true
 image.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wgpu.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
 
 [dev-dependencies]
 naga.workspace = true

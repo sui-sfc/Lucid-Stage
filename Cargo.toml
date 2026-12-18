@@ -5,12 +5,13 @@ members = [
     "crates/camera-engine",
     "crates/model-engine",
     "crates/stage-director",
+    "crates/stage-score",
     "crates/renderer",
     "crates/viewer",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
@@ -19,6 +20,8 @@ thiserror = "2"
 encoding_rs = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 glam = { version = "0.30", features = ["bytemuck"] }
 wgpu = "30"
 winit = "0.30"
@@ -26,6 +29,9 @@ pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 naga = { version = "30", features = ["wgsl-in"] }
+symphonia = { version = "0.5", features = ["mp3", "flac", "pcm", "wav", "ogg", "vorbis", "aac", "isomp4"] }
+realfft = "3.4"
+cosmic-text = "0.14"
 
 [profile.release]
 lto = "thin"

@@ -1,6 +1,6 @@
 [package]
 name = "lucid-stage"
-description = "Lucid Stage: PMX model + motion + camera + city background + lyrics in one app, with MP4 export"
+description = "Lucid Stage: 3D procedural city stage background generator, VMD camera previewer, PNG/MP4 exporter, and music-synced auto-camera tool"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ license.workspace = true
 vmd-core = { path = "../vmd-core" }
 camera-engine = { path = "../camera-engine" }
 model-engine = { path = "../model-engine" }
+stage-score = { path = "../stage-score" }
 renderer = { path = "../renderer" }
 stage-director = { path = "../stage-director" }
 lucid-core = { git = "https://github.com/sui-sfc/Lucid", rev = "98ef35af2f7fdc510a2f640cd7ceb3b1f232f330", default-features = false }

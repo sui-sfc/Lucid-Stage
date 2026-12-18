@@ -9,7 +9,7 @@ pub use error::{CameraChannel, VmdError};
 pub use parser::{
     BONE_FRAME_SIZE, CAMERA_FRAME_SIZE, FACE_FRAME_SIZE, HEADER_SIZE, MIN_HEADER_SIZE,
     MODEL_NAME_SIZE, ParseOptions, VMD_HEADER_0002, encode_vmd_camera_bytes,
-    parse_vmd_camera_bytes, parse_vmd_camera_file,
+    parse_vmd_camera_bytes, parse_vmd_camera_file, write_vmd_camera_file,
 };
 
 /// VMD の線形補間（デフォルト）24-byte パラメータ。

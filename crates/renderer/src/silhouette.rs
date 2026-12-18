@@ -1,0 +1,180 @@
+//! 中央ステージに立つ人型シルエット（仕様書 7 節）。
+//!
+//! MMD 標準モデル相当の高さ (~16.0 MMD 単位、足元 y=0、正面 -Z) で構成し、
+//! 歌詞・光・明度上限との干渉をプレビューで確認できる。
+
+use camera_engine::CoordinateConverter;
+use glam::Vec3;
+
+use crate::city_geometry::CityVertex;
+
+const MAT_SILHOUETTE: f32 = 3.0;
+
+/// MMD 座標系の原点 `(0, 0, 0)` に立つ人型シルエットメッシュを生成する。
+pub fn build_performer_silhouette() -> Vec<CityVertex> {
+    let mut out = Vec::new();
+
+    // 脚（左右）
+    push_mmd_box(&mut out, Vec3::new(-0.95, 3.9, 0.0), Vec3::new(1.0, 7.8, 1.1));
+    push_mmd_box(&mut out, Vec3::new(0.95, 3.9, 0.0), Vec3::new(1.0, 7.8, 1.1));
+    // 足元ベース（接地確認用）
+    push_mmd_box(&mut out, Vec3::new(-0.95, 0.35, -0.35), Vec3::new(1.1, 0.7, 1.9));
+    push_mmd_box(&mut out, Vec3::new(0.95, 0.35, -0.35), Vec3::new(1.1, 0.7, 1.9));
+
+    // スカート／腰まわり
+    push_mmd_frustum(&mut out, Vec3::new(0.0, 6.4, 0.0), 2.55, 1.55, 2.8, 16);
+
+    // 胴体・肩
+    push_mmd_box(&mut out, Vec3::new(0.0, 10.6, 0.0), Vec3::new(2.7, 3.2, 1.5));
+    push_mmd_box(&mut out, Vec3::new(0.0, 12.2, 0.0), Vec3::new(3.6, 0.9, 1.4));
+
+    // 腕（やや外向きに自然な立ち姿）
+    push_mmd_box(&mut out, Vec3::new(-2.15, 10.2, 0.0), Vec3::new(0.75, 4.4, 0.8));
+    push_mmd_box(&mut out, Vec3::new(2.15, 10.2, 0.0), Vec3::new(0.75, 4.4, 0.8));
+
+    // 首・頭部
+    push_mmd_box(&mut out, Vec3::new(0.0, 12.95, 0.0), Vec3::new(0.75, 0.9, 0.75));
+    push_mmd_sphere(&mut out, Vec3::new(0.0, 14.55, 0.0), 1.35, 16, 12);
+
+    // ツインテール風シルエットアクセント（MMD ステージでの横幅感も把握しやすくする）
+    push_mmd_frustum(&mut out, Vec3::new(-2.1, 10.6, 0.7), 0.75, 0.35, 4.2, 10);
+    push_mmd_frustum(&mut out, Vec3::new(2.1, 10.6, 0.7), 0.75, 0.35, 4.2, 10);
+
+    out
+}
+
+fn push_mmd_box(out: &mut Vec<CityVertex>, center_mmd: Vec3, size: Vec3) {
+    let center = CoordinateConverter::mmd_point_to_lucid(center_mmd);
+    let h = size * 0.5;
+    let faces: [([Vec3; 4], Vec3); 6] = [
+        (
+            [
+                Vec3::new(-h.x, -h.y, h.z),
+                Vec3::new(h.x, -h.y, h.z),
+                Vec3::new(h.x, h.y, h.z),
+                Vec3::new(-h.x, h.y, h.z),
+            ],
+            Vec3::Z,
+        ),
+        (
+            [
+                Vec3::new(h.x, -h.y, -h.z),
+                Vec3::new(-h.x, -h.y, -h.z),
+                Vec3::new(-h.x, h.y, -h.z),
+                Vec3::new(h.x, h.y, -h.z),
+            ],
+            -Vec3::Z,
+        ),
+        (
+            [
+                Vec3::new(h.x, -h.y, h.z),
+                Vec3::new(h.x, -h.y, -h.z),
+                Vec3::new(h.x, h.y, -h.z),
+                Vec3::new(h.x, h.y, h.z),
+            ],
+            Vec3::X,
+        ),
+        (
+            [
+                Vec3::new(-h.x, -h.y, -h.z),
+                Vec3::new(-h.x, -h.y, h.z),
+                Vec3::new(-h.x, h.y, h.z),
+                Vec3::new(-h.x, h.y, -h.z),
+            ],
+            -Vec3::X,
+        ),
+        (
+            [
+                Vec3::new(-h.x, h.y, h.z),
+                Vec3::new(h.x, h.y, h.z),
+                Vec3::new(h.x, h.y, -h.z),
+                Vec3::new(-h.x, h.y, -h.z),
+            ],
+            Vec3::Y,
+        ),
+        (
+            [
+                Vec3::new(-h.x, -h.y, -h.z),
+                Vec3::new(h.x, -h.y, -h.z),
+                Vec3::new(h.x, -h.y, h.z),
+                Vec3::new(-h.x, -h.y, h.z),
+            ],
+            -Vec3::Y,
+        ),
+    ];
+    for (quad, n) in faces {
+        let v = quad.map(|p| CityVertex {
+            position: (center + p).to_array(),
+            normal: n.to_array(),
+            uv_meta: [0.0, 0.0, MAT_SILHOUETTE, 0.0],
+        });
+        out.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+    }
+}
+
+fn push_mmd_frustum(
+    out: &mut Vec<CityVertex>,
+    base_center_mmd: Vec3,
+    r_bottom: f32,
+    r_top: f32,
+    height: f32,
+    segments: u32,
+) {
+    let base = CoordinateConverter::mmd_point_to_lucid(base_center_mmd);
+    for i in 0..segments {
+        let a0 = (i as f32) / (segments as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32) / (segments as f32) * std::f32::consts::TAU;
+        let d0 = Vec3::new(a0.cos(), 0.0, a0.sin());
+        let d1 = Vec3::new(a1.cos(), 0.0, a1.sin());
+        let b0 = base + d0 * r_bottom;
+        let b1 = base + d1 * r_bottom;
+        let t0 = base + Vec3::Y * height + d0 * r_top;
+        let t1 = base + Vec3::Y * height + d1 * r_top;
+        let mk = |p: Vec3, n: Vec3| CityVertex {
+            position: p.to_array(),
+            normal: n.to_array(),
+            uv_meta: [0.0, 0.0, MAT_SILHOUETTE, 0.0],
+        };
+        out.extend_from_slice(&[
+            mk(b0, d0),
+            mk(b1, d1),
+            mk(t1, d1),
+            mk(b0, d0),
+            mk(t1, d1),
+            mk(t0, d0),
+        ]);
+    }
+}
+
+fn push_mmd_sphere(
+    out: &mut Vec<CityVertex>,
+    center_mmd: Vec3,
+    radius: f32,
+    segments: u32,
+    rings: u32,
+) {
+    let center = CoordinateConverter::mmd_point_to_lucid(center_mmd);
+    let vert = |r: u32, s: u32| -> CityVertex {
+        let phi = (r as f32) / (rings as f32) * std::f32::consts::PI;
+        let theta = (s as f32) / (segments as f32) * std::f32::consts::TAU;
+        let n = Vec3::new(
+            phi.sin() * theta.cos(),
+            phi.cos(),
+            phi.sin() * theta.sin(),
+        );
+        CityVertex {
+            position: (center + n * radius).to_array(),
+            normal: n.to_array(),
+            uv_meta: [0.0, 0.0, MAT_SILHOUETTE, 0.0],
+        }
+    };
+    for r in 0..rings {
+        for s in 0..segments {
+            let v00 = vert(r, s);
+            let v10 = vert(r + 1, s);
+            let v11 = vert(r + 1, s + 1);
+            let v01 = vert(r, s + 1);
+            out.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+        }
+    }
+}
