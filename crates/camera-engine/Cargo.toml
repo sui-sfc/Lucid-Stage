@@ -1,0 +1,11 @@
+[package]
+name = "camera-engine"
+description = "MMD camera interpolation, timeline evaluation, coordinate conversion, and projection builder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vmd-core = { path = "../vmd-core" }
+glam.workspace = true
+tracing.workspace = true
