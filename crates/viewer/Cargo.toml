@@ -1,6 +1,6 @@
 [package]
 name = "lucid-stage"
-description = "MMD camera VMD verification viewer, PNG sequence renderer, and Test A-E fixture generator"
+description = "Lucid Stage: 3D procedural city stage background generator, VMD camera previewer, PNG/MP4 exporter, and music-synced auto-camera tool"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 vmd-core = { path = "../vmd-core" }
 camera-engine = { path = "../camera-engine" }
+stage-score = { path = "../stage-score" }
 renderer = { path = "../renderer" }
 glam.workspace = true
 pollster.workspace = true

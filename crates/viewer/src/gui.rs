@@ -1,15 +1,21 @@
-//! 検証用 3D ビューワー（winit + wgpu）。
+//! Lucid Stage 3D プレビュービューワー（winit + wgpu）。
 //!
-//! オフライン PNG レンダラーと同一の `CameraEngine` および `SceneRenderer` を使用する。
+//! オフライン PNG / MP4 レンダラーと同一の `CameraEngine`・`StageScore`・`StageRenderer` を使用する。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use camera_engine::{CameraEngine, TimelinePosition};
-use renderer::{OffscreenPngRenderer, SceneRenderer, frame_png_path};
+use camera_engine::{AutoCameraConfig, CameraEngine, TimelinePosition, generate_auto_camera};
+use renderer::{
+    OffscreenPngRenderer, SceneMode, StageRenderOptions, StageRenderer, frame_png_path,
+};
+use stage_score::{StageScore, load_lrc_file, load_or_analyze_score};
 use tracing::{error, info};
-use vmd_core::{ParseOptions, VmdCameraMotion, encode_vmd_camera_bytes, parse_vmd_camera_bytes, parse_vmd_camera_file};
+use vmd_core::{
+    ParseOptions, VmdCameraMotion, encode_vmd_camera_bytes, parse_vmd_camera_bytes,
+    parse_vmd_camera_file,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
@@ -20,52 +26,113 @@ use winit::window::{Window, WindowId};
 use crate::diagnostics::{format_camera_report, log_vmd_summary};
 use crate::fixtures::test_a_fixed;
 
-pub fn run_viewer(initial_vmd: Option<PathBuf>, initial_frame: u32) -> Result<(), String> {
-    let motion = match initial_vmd {
-        Some(path) => match parse_vmd_camera_file(&path, ParseOptions::default()) {
-            Ok(m) => {
-                log_vmd_summary(&m);
-                m
-            }
-            Err(e) => {
-                error!("Failed to load VMD '{}': {e}", path.display());
-                return Err(e.to_string());
-            }
-        },
-        None => {
-            info!("No VMD specified; loading built-in Test A (fixed camera) fixture");
-            let bytes = encode_vmd_camera_bytes(&test_a_fixed());
-            let mut m = parse_vmd_camera_bytes(&bytes, ParseOptions::default())
-                .map_err(|e| e.to_string())?;
-            m.source_name = Some("built-in: Test A (fixed)".to_string());
-            log_vmd_summary(&m);
-            m
+/// ビューワー起動時の初期設定。
+#[derive(Debug, Clone)]
+pub struct ViewerLaunchConfig {
+    pub vmd: Option<PathBuf>,
+    pub audio: Option<PathBuf>,
+    pub lrc: Option<PathBuf>,
+    pub auto_camera: bool,
+    pub initial_frame: u32,
+    pub cache_dir: PathBuf,
+    pub render_options: StageRenderOptions,
+}
+
+impl Default for ViewerLaunchConfig {
+    fn default() -> Self {
+        Self {
+            vmd: None,
+            audio: None,
+            lrc: None,
+            auto_camera: false,
+            initial_frame: 0,
+            cache_dir: PathBuf::from(".lucid-stage-cache"),
+            render_options: StageRenderOptions::default(),
         }
+    }
+}
+
+pub fn run_viewer(cfg: ViewerLaunchConfig) -> Result<(), String> {
+    let engine = CameraEngine::default();
+
+    let score = if let Some(audio_path) = &cfg.audio {
+        let (sc, hit) = load_or_analyze_score(audio_path, cfg.lrc.as_deref(), &cfg.cache_dir)
+            .map_err(|e| e.to_string())?;
+        info!(
+            cache_hit = hit,
+            bpm = sc.bpm,
+            sections = sc.sections.len(),
+            lyrics = sc.lyrics.len(),
+            "Loaded stage score for viewer"
+        );
+        sc
+    } else {
+        let mut sc = StageScore::default_ambient(60.0);
+        if let Some(lrc_path) = &cfg.lrc {
+            sc.lyrics = load_lrc_file(lrc_path, sc.duration).map_err(|e| e.to_string())?;
+        }
+        sc
+    };
+
+    let motion = if let Some(path) = &cfg.vmd {
+        let m = parse_vmd_camera_file(path, ParseOptions::default()).map_err(|e| e.to_string())?;
+        log_vmd_summary(&m);
+        m
+    } else if cfg.auto_camera {
+        let kfs = generate_auto_camera(&score, AutoCameraConfig::default(), &engine);
+        let bytes = encode_vmd_camera_bytes(&kfs);
+        let mut m = parse_vmd_camera_bytes(&bytes, ParseOptions::default())
+            .map_err(|e| e.to_string())?;
+        m.source_name = Some(format!("auto-camera ({})", score.title));
+        log_vmd_summary(&m);
+        m
+    } else {
+        info!("No VMD specified; loading built-in Test A (fixed camera) fixture");
+        let bytes = encode_vmd_camera_bytes(&test_a_fixed());
+        let mut m = parse_vmd_camera_bytes(&bytes, ParseOptions::default())
+            .map_err(|e| e.to_string())?;
+        m.source_name = Some("built-in: Test A (fixed)".to_string());
+        log_vmd_summary(&m);
+        m
     };
 
     let event_loop = EventLoop::new().map_err(|e| format!("failed to create event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
 
-    let mut app = ViewerApp::new(motion, initial_frame);
+    let mut app = ViewerApp::new(
+        motion,
+        score,
+        cfg.initial_frame,
+        cfg.render_options,
+        cfg.cache_dir,
+        cfg.audio,
+        cfg.lrc,
+    );
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("event loop error: {e}"))
 }
 
 struct GpuState {
-    window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_info: wgpu::AdapterInfo,
     config: wgpu::SurfaceConfiguration,
-    scene: SceneRenderer,
+    stage: StageRenderer,
+    // Surface より後に破棄されるようウィンドウは最後に配置する
+    window: Arc<Window>,
 }
 
 struct ViewerApp {
     gpu: Option<GpuState>,
     engine: CameraEngine,
     motion: VmdCameraMotion,
+    score: StageScore,
+    render_options: StageRenderOptions,
+    cache_dir: PathBuf,
+    audio_path: Option<PathBuf>,
+    lrc_path: Option<PathBuf>,
     current_frame: u32,
     playing: bool,
     play_anchor_time: Instant,
@@ -75,11 +142,24 @@ struct ViewerApp {
 }
 
 impl ViewerApp {
-    fn new(motion: VmdCameraMotion, initial_frame: u32) -> Self {
+    fn new(
+        motion: VmdCameraMotion,
+        score: StageScore,
+        initial_frame: u32,
+        render_options: StageRenderOptions,
+        cache_dir: PathBuf,
+        audio_path: Option<PathBuf>,
+        lrc_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             gpu: None,
             engine: CameraEngine::default(),
             motion,
+            score,
+            render_options,
+            cache_dir,
+            audio_path,
+            lrc_path,
             current_frame: initial_frame,
             playing: false,
             play_anchor_time: Instant::now(),
@@ -89,45 +169,86 @@ impl ViewerApp {
         }
     }
 
-    fn load_vmd_path(&mut self, path: &Path) {
-        match parse_vmd_camera_file(path, ParseOptions::default()) {
-            Ok(m) => {
-                log_vmd_summary(&m);
-                self.current_frame = m.first_frame().unwrap_or(0);
-                self.playing = false;
-                self.motion = m;
-                self.last_error = None;
-                self.update_window_title();
+    fn handle_dropped_file(&mut self, path: &Path) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "vmd" => match parse_vmd_camera_file(path, ParseOptions::default()) {
+                Ok(m) => {
+                    log_vmd_summary(&m);
+                    self.current_frame = m.first_frame().unwrap_or(0);
+                    self.playing = false;
+                    self.motion = m;
+                    self.last_error = None;
+                }
+                Err(e) => {
+                    error!("VMD load error (viewer stays alive): {e}");
+                    self.last_error = Some(e.to_string());
+                }
+            },
+            "lrc" => {
+                self.lrc_path = Some(path.to_path_buf());
+                match load_lrc_file(path, self.score.duration) {
+                    Ok(lines) => {
+                        info!("Loaded {} LRC lines from {}", lines.len(), path.display());
+                        self.score.lyrics = lines;
+                        self.last_error = None;
+                    }
+                    Err(e) => {
+                        error!("LRC load error: {e}");
+                        self.last_error = Some(e.to_string());
+                    }
+                }
             }
-            Err(e) => {
-                error!("VMD load error (viewer stays alive): {e}");
-                self.last_error = Some(e.to_string());
-                self.update_window_title();
+            "mp3" | "flac" | "wav" | "ogg" | "m4a" => {
+                self.audio_path = Some(path.to_path_buf());
+                match load_or_analyze_score(path, self.lrc_path.as_deref(), &self.cache_dir) {
+                    Ok((sc, hit)) => {
+                        info!(cache_hit = hit, "Loaded audio score from {}", path.display());
+                        self.score = sc;
+                        self.last_error = None;
+                    }
+                    Err(e) => {
+                        error!("Audio analysis error: {e}");
+                        self.last_error = Some(e.to_string());
+                    }
+                }
+            }
+            _ => {
+                self.last_error = Some(format!("unsupported file extension: .{ext}"));
             }
         }
+        self.update_window_title();
+    }
+
+    fn max_timeline_frame(&self) -> u32 {
+        let vmd_last = self.motion.last_frame().unwrap_or(0);
+        let score_last = (self.score.duration * 30.0).round() as u32;
+        vmd_last.max(score_last)
     }
 
     fn update_window_title(&self) {
         let Some(gpu) = &self.gpu else { return };
-        let name = self.motion.source_name.as_deref().unwrap_or("VMD");
-        let last = self.motion.last_frame().unwrap_or(0);
+        let name = self.motion.source_name.as_deref().unwrap_or("Camera");
+        let last = self.max_timeline_frame();
         let state_str = if self.playing { "PLAY" } else { "PAUSE" };
+        let scene_str = match self.render_options.scene_mode {
+            SceneMode::ScanCity => self.render_options.theme.label(),
+            SceneMode::DebugVerification => "DebugP0",
+        };
+        let lyr_str = if self.render_options.lyrics_enabled { "ON" } else { "OFF" };
+        let sil_str = if self.render_options.silhouette_enabled { "ON" } else { "OFF" };
+
         let title = if let Some(err) = &self.last_error {
-            format!("Lucid-Stage | ERROR: {err}")
-        } else if let Some(cam) = self.engine.evaluate_frame(
-            &self.motion,
-            self.current_frame,
-            gpu.config.width,
-            gpu.config.height,
-        ) {
-            format!(
-                "Lucid-Stage | {name} | Frame {}/{last} [{state_str}] | FOV {:.1}° | {} | [Space:Play ←/→:Step P:PNG L:Log Drop:VMD]",
-                self.current_frame,
-                cam.state.fov_deg,
-                if cam.state.perspective { "Persp" } else { "Ortho" }
-            )
+            format!("Lucid Stage | ERROR: {err}")
         } else {
-            format!("Lucid-Stage | {name} | Frame {}", self.current_frame)
+            format!(
+                "Lucid Stage | {name} | F:{}/{last} [{state_str}] | {scene_str} | Luma:{:.2} | Lyr:{lyr_str} Sil:{sil_str} | [Space ←/→ Tab S:Sil T:Lyr C:Theme [/]:Luma P:PNG L:Log]",
+                self.current_frame, self.render_options.max_luma,
+            )
         };
         gpu.window.set_title(&title);
     }
@@ -142,15 +263,17 @@ impl ViewerApp {
         else {
             return;
         };
+        let t = f64::from(self.current_frame) / 30.0;
+        let cue = self.score.evaluate_cue(t);
         let out_path = frame_png_path(Path::new("output"), u64::from(self.current_frame));
-        let offscreen = OffscreenPngRenderer::from_device(
+        let mut offscreen = OffscreenPngRenderer::from_device(
             gpu.device.clone(),
             gpu.queue.clone(),
             gpu.adapter_info.clone(),
             width,
             height,
         );
-        match offscreen.render_to_png(&cam, &out_path) {
+        match offscreen.render_stage_to_png(&cam, &cue, self.render_options, &out_path) {
             Ok(()) => info!("Saved PNG: {}", out_path.display()),
             Err(e) => error!("PNG save failed: {e}"),
         }
@@ -166,7 +289,19 @@ impl ViewerApp {
             .engine
             .evaluate_frame(&self.motion, self.current_frame, w, h)
         {
+            let t = f64::from(self.current_frame) / 30.0;
+            let cue = self.score.evaluate_cue(t);
             println!("{}", format_camera_report(&cam, w, h));
+            println!(
+                "[StageCue] t={:.3}s section={} final_chorus={} intensity={:.3} beat={:.3} win={:.3} lyric={:?}",
+                cue.time,
+                cue.section_kind.label_str(),
+                cue.is_final_chorus,
+                cue.intensity,
+                cue.beat_pulse,
+                cue.window_density,
+                cue.active_lyric.as_ref().map(|l| (&l.text, l.confidence)),
+            );
         }
     }
 
@@ -174,7 +309,7 @@ impl ViewerApp {
         if self.playing {
             let elapsed = self.play_anchor_time.elapsed().as_secs_f64();
             let pos = TimelinePosition::from_seconds(elapsed, 30, 1);
-            let max_frame = self.motion.last_frame().unwrap_or(0);
+            let max_frame = self.max_timeline_frame();
             let next = self.play_anchor_frame.saturating_add(pos.frame as u32);
             if next > max_frame && max_frame > 0 {
                 self.current_frame = max_frame;
@@ -185,7 +320,7 @@ impl ViewerApp {
             self.update_window_title();
         }
 
-        let Some(gpu) = &self.gpu else { return };
+        let Some(gpu) = &mut self.gpu else { return };
         let Some(cam) = self.engine.evaluate_frame(
             &self.motion,
             self.current_frame,
@@ -210,12 +345,22 @@ impl ViewerApp {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
+        let t = f64::from(self.current_frame) / 30.0;
+        let cue = self.score.evaluate_cue(t);
+
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("viewer_encoder"),
+                label: Some("viewer_stage_encoder"),
             });
-        gpu.scene.render_to_view(&gpu.queue, &mut encoder, &view, &cam);
+        gpu.stage.render_frame(
+            &gpu.queue,
+            &mut encoder,
+            &view,
+            &cam,
+            &cue,
+            self.render_options,
+        );
         gpu.queue.submit(Some(encoder.finish()));
         gpu.window.pre_present_notify();
         gpu.queue.present(frame);
@@ -228,7 +373,7 @@ impl ApplicationHandler for ViewerApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Lucid-Stage | MMD Camera VMD Viewer")
+            .with_title("Lucid Stage | Stage Background Viewer")
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
         let window = Arc::new(
             event_loop
@@ -283,16 +428,16 @@ impl ApplicationHandler for ViewerApp {
         };
         surface.configure(&device, &config);
 
-        let scene = SceneRenderer::new(&device, format, config.width, config.height);
+        let stage = StageRenderer::new(&device, format, config.width, config.height);
 
         self.gpu = Some(GpuState {
-            window,
             surface,
             device,
             queue,
             adapter_info,
             config,
-            scene,
+            stage,
+            window,
         });
         self.update_window_title();
     }
@@ -311,11 +456,11 @@ impl ApplicationHandler for ViewerApp {
                     gpu.config.width = new_size.width;
                     gpu.config.height = new_size.height;
                     gpu.surface.configure(&gpu.device, &gpu.config);
-                    gpu.scene.resize(&gpu.device, new_size.width, new_size.height);
+                    gpu.stage.resize(&gpu.device, new_size.width, new_size.height);
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                self.load_vmd_path(&path);
+                self.handle_dropped_file(&path);
             }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed =>
@@ -347,7 +492,34 @@ impl ApplicationHandler for ViewerApp {
                     }
                     PhysicalKey::Code(KeyCode::End) => {
                         self.playing = false;
-                        self.current_frame = self.motion.last_frame().unwrap_or(0);
+                        self.current_frame = self.max_timeline_frame();
+                        self.update_window_title();
+                    }
+                    PhysicalKey::Code(KeyCode::Tab) => {
+                        self.render_options.scene_mode = self.render_options.scene_mode.toggle();
+                        self.update_window_title();
+                    }
+                    PhysicalKey::Code(KeyCode::KeyS) => {
+                        self.render_options.silhouette_enabled =
+                            !self.render_options.silhouette_enabled;
+                        self.update_window_title();
+                    }
+                    PhysicalKey::Code(KeyCode::KeyT) => {
+                        self.render_options.lyrics_enabled = !self.render_options.lyrics_enabled;
+                        self.update_window_title();
+                    }
+                    PhysicalKey::Code(KeyCode::KeyC) => {
+                        self.render_options.theme = self.render_options.theme.next();
+                        self.update_window_title();
+                    }
+                    PhysicalKey::Code(KeyCode::BracketLeft) => {
+                        self.render_options.max_luma =
+                            (self.render_options.max_luma - 0.05).clamp(0.20, 1.0);
+                        self.update_window_title();
+                    }
+                    PhysicalKey::Code(KeyCode::BracketRight) => {
+                        self.render_options.max_luma =
+                            (self.render_options.max_luma + 0.05).clamp(0.20, 1.0);
                         self.update_window_title();
                     }
                     PhysicalKey::Code(KeyCode::KeyP) => {

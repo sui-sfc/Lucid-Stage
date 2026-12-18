@@ -434,3 +434,30 @@ pub fn encode_vmd_camera_bytes(keyframes: &[CameraKeyframe]) -> Vec<u8> {
 
     out
 }
+
+/// カメラキーフレーム列を VMD 0002 ファイルとして書き出す。
+pub fn write_vmd_camera_file(
+    path: impl AsRef<Path>,
+    keyframes: &[CameraKeyframe],
+) -> Result<(), VmdError> {
+    let path_ref = path.as_ref();
+    if let Some(parent) = path_ref.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| VmdError::Io {
+            path: path_ref.to_path_buf(),
+            source,
+        })?;
+    }
+    let bytes = encode_vmd_camera_bytes(keyframes);
+    fs::write(path_ref, bytes).map_err(|source| VmdError::Io {
+        path: path_ref.to_path_buf(),
+        source,
+    })?;
+    info!(
+        file = %path_ref.display(),
+        keyframes = keyframes.len(),
+        "Wrote VMD camera file"
+    );
+    Ok(())
+}

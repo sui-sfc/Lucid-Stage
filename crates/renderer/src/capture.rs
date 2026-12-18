@@ -1,19 +1,21 @@
-//! オフスクリーン PNG 連番レンダラー（仕様書 11 節）。
+//! オフスクリーンレンダラー（PNG 連番 & MP4 書き出し共通）。
 //!
-//! リアルタイムプレビューと同一の `SceneRenderer` と `EvaluatedCamera` を使用し、
-//! sRGB 基準 (`Rgba8UnormSrgb`) で 1920×1080 等の任意解像度 PNG を出力する。
+//! リアルタイムプレビューと同一の `StageRenderer` と `EvaluatedCamera` を使用し、
+//! sRGB 基準 (`Rgba8UnormSrgb`) で 1920×1080 等の任意解像度 RGBA8 / PNG を出力する。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use camera_engine::EvaluatedCamera;
 use image::{ImageBuffer, Rgba};
+use stage_score::{StageCue, StageScore};
 use tracing::info;
 
 use crate::RendererError;
-use crate::scene::SceneRenderer;
+use crate::city_renderer::StageRenderer;
+use crate::theme::{SceneMode, StageRenderOptions};
 
-/// PNG 出力用の標準カラーフォーマット（sRGB 基準）。
+/// オフスクリーン出力用の標準カラーフォーマット（sRGB 基準）。
 pub const OFFSCREEN_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 /// PNG 連番ファイル名を生成する（例: `frame_000000.png`）。
@@ -21,12 +23,12 @@ pub fn frame_png_path(output_dir: &Path, frame_number: u64) -> PathBuf {
     output_dir.join(format!("frame_{frame_number:06}.png"))
 }
 
-/// オフスクリーン描画＋PNG 書き出し器。
+/// オフスクリーン描画＋PNG/RGBA8 読み戻し器。
 pub struct OffscreenPngRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_info: wgpu::AdapterInfo,
-    scene: SceneRenderer,
+    stage: StageRenderer,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
     readback_buf: wgpu::Buffer,
@@ -57,7 +59,9 @@ impl OffscreenPngRenderer {
                     ..Default::default()
                 })
                 .await
-                .map_err(|e| RendererError::GpuInit(format!("no compatible GPU adapter found: {e}")))?,
+                .map_err(|e| {
+                    RendererError::GpuInit(format!("no compatible GPU adapter found: {e}"))
+                })?,
         };
 
         let adapter_info = adapter.get_info();
@@ -90,10 +94,10 @@ impl OffscreenPngRenderer {
     ) -> Self {
         let w = width.max(1);
         let h = height.max(1);
-        let scene = SceneRenderer::new(&device, OFFSCREEN_COLOR_FORMAT, w, h);
+        let stage = StageRenderer::new(&device, OFFSCREEN_COLOR_FORMAT, w, h);
 
         let color_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("offscreen_png_color"),
+            label: Some("offscreen_stage_color"),
             size: wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -112,7 +116,7 @@ impl OffscreenPngRenderer {
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded.div_ceil(align) * align;
         let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("offscreen_png_readback"),
+            label: Some("offscreen_stage_readback"),
             size: u64::from(padded_bytes_per_row) * u64::from(h),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -122,7 +126,7 @@ impl OffscreenPngRenderer {
             device,
             queue,
             adapter_info,
-            scene,
+            stage,
             color_tex,
             color_view,
             readback_buf,
@@ -140,16 +144,21 @@ impl OffscreenPngRenderer {
         (self.width, self.height)
     }
 
-    /// 1 フレームを描画し、sRGB RGBA8 ピクセル列 (`width * height * 4` bytes) を返す。
-    pub fn render_rgba8(&self, camera: &EvaluatedCamera) -> Result<Vec<u8>, RendererError> {
+    /// `StageCue` と `StageRenderOptions` に従って 1 フレーム描画し、sRGB RGBA8 ピクセル列を返す。
+    pub fn render_stage_rgba8(
+        &mut self,
+        camera: &EvaluatedCamera,
+        cue: &StageCue,
+        options: StageRenderOptions,
+    ) -> Result<Vec<u8>, RendererError> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("offscreen_render_encoder"),
+                label: Some("offscreen_stage_encoder"),
             });
 
-        self.scene
-            .render_to_view(&self.queue, &mut encoder, &self.color_view, camera);
+        self.stage
+            .render_frame(&self.queue, &mut encoder, &self.color_view, camera, cue, options);
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -204,10 +213,26 @@ impl OffscreenPngRenderer {
         Ok(pixels)
     }
 
-    /// 1 フレームを描画して指定パスへ PNG 保存する。
+    /// P0 互換: デバッグ検証シーンを 1 フレーム描画して PNG 保存する。
     pub fn render_to_png(
-        &self,
+        &mut self,
         camera: &EvaluatedCamera,
+        output_path: &Path,
+    ) -> Result<(), RendererError> {
+        let cue = StageScore::default_ambient(10.0).evaluate_cue(camera.raw_mmd.vmd_frame / 30.0);
+        let opts = StageRenderOptions {
+            scene_mode: SceneMode::DebugVerification,
+            ..Default::default()
+        };
+        self.render_stage_to_png(camera, &cue, opts, output_path)
+    }
+
+    /// `StageCue` と `StageRenderOptions` で 1 フレーム描画し PNG 保存する。
+    pub fn render_stage_to_png(
+        &mut self,
+        camera: &EvaluatedCamera,
+        cue: &StageCue,
+        options: StageRenderOptions,
         output_path: &Path,
     ) -> Result<(), RendererError> {
         if let Some(parent) = output_path.parent()
@@ -219,7 +244,7 @@ impl OffscreenPngRenderer {
             })?;
         }
 
-        let pixels = self.render_rgba8(camera)?;
+        let pixels = self.render_stage_rgba8(camera, cue, options)?;
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(self.width, self.height, pixels).ok_or_else(|| {
                 RendererError::PngSave {

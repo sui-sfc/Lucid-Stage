@@ -1,0 +1,15 @@
+[package]
+name = "stage-score"
+description = "Audio decoding, music structure/beat analysis, LRC lyrics parsing, climax budget, and JSON score cache for Lucid Stage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+encoding_rs.workspace = true
+realfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

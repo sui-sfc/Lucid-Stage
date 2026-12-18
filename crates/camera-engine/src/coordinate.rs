@@ -173,6 +173,70 @@ impl CoordinateConverter {
             perspective: params.perspective,
         }
     }
+
+    /// Lucid 右手系の位置ベクトルを MMD 左手系へ戻す (`z` 反転)。
+    #[inline]
+    pub fn lucid_point_to_mmd(p: Vec3) -> Vec3 {
+        Vec3::new(p.x, p.y, -p.z)
+    }
+
+    /// Lucid 右手系の方向ベクトルを MMD 左手系へ戻す (`z` 反転)。
+    #[inline]
+    pub fn lucid_dir_to_mmd(d: Vec3) -> Vec3 {
+        Vec3::new(d.x, d.y, -d.z)
+    }
+
+    /// Lucid 右手系のカメラ姿勢（注視点・カメラ位置・上ベクトル・画角・透視フラグ）を
+    /// MMD VMD の `CameraKeyframe` へ逆変換する（P0 読み込み変換の正確な逆写像）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn lucid_camera_to_mmd_keyframe(
+        &self,
+        frame_number: u32,
+        target_lucid: Vec3,
+        eye_lucid: Vec3,
+        up_lucid: Vec3,
+        fov_deg: u32,
+        perspective: bool,
+        interpolation: [u8; 24],
+    ) -> vmd_core::CameraKeyframe {
+        let target_mmd = Self::lucid_point_to_mmd(target_lucid);
+        let eye_mmd = Self::lucid_point_to_mmd(eye_lucid);
+        let diff = target_mmd - eye_mmd;
+        let dist_abs = diff.length().max(1e-3);
+        let forward_mmd = diff / dist_abs;
+
+        // forward_mmd = R_y(ry) * R_x(rx) * (0, 0, 1) = (sin(ry)*cos(rx), -sin(rx), cos(ry)*cos(rx))
+        let rx = (-forward_mmd.y).clamp(-1.0, 1.0).asin();
+        let ry = forward_mmd.x.atan2(forward_mmd.z);
+
+        // ロール角 rz: base_rot = R_y(ry) * R_x(rx)
+        let base_rot = mmd_lh_rotation_yxz(rx, ry, 0.0);
+        let base_right = base_rot * Vec3::X;
+        let base_up = base_rot * Vec3::Y;
+
+        let up_mmd_raw = Self::lucid_dir_to_mmd(up_lucid);
+        // forward に直交する成分を射影して正規化
+        let up_ortho = (up_mmd_raw - forward_mmd * up_mmd_raw.dot(forward_mmd))
+            .try_normalize()
+            .unwrap_or(base_up);
+        let cz = up_ortho.dot(base_up);
+        let sz = -up_ortho.dot(base_right);
+        let rz = sz.atan2(cz);
+
+        let vmd_rx = if self.convention.invert_vmd_rot_x { -rx } else { rx };
+        let vmd_ry = if self.convention.invert_vmd_rot_y { -ry } else { ry };
+        let vmd_rz = if self.convention.invert_vmd_rot_z { -rz } else { rz };
+
+        vmd_core::CameraKeyframe {
+            frame_number,
+            distance: -dist_abs,
+            position: target_mmd.to_array(),
+            rotation: [vmd_rx, vmd_ry, vmd_rz],
+            interpolation,
+            view_angle: fov_deg.clamp(1, 179),
+            perspective: if perspective { 0 } else { 1 },
+        }
+    }
 }
 
 /// 左手系（DirectX 互換）の軸回転行列（列ベクトル適用）。
