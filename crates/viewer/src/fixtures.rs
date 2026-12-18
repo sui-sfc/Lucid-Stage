@@ -137,12 +137,12 @@ pub fn test_e_composite() -> Vec<CameraKeyframe> {
     let deg = |d: f32| d.to_radians();
     // チャンネルごとに異なる非線形ベジェ曲線を設定
     let ease_in_out: [u8; 24] = [
-        64, 63, 0, 127,   // X: S字イーズインアウト
-        100, 127, 0, 20,  // Y: 強いイーズイン
-        0, 27, 107, 127,  // Z: 強いイーズアウト
-        80, 47, 0, 127,   // Rot: S字
-        90, 37, 10, 117,  // Dist: S字
-        64, 63, 0, 127,   // FOV: S字
+        64, 63, 0, 127, // X: S字イーズインアウト
+        100, 127, 0, 20, // Y: 強いイーズイン
+        0, 27, 107, 127, // Z: 強いイーズアウト
+        80, 47, 0, 127, // Rot: S字
+        90, 37, 10, 117, // Dist: S字
+        64, 63, 0, 127, // FOV: S字
     ];
     vec![
         CameraKeyframe {
@@ -193,4 +193,101 @@ pub fn write_all_fixtures(output_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         written.push(path);
     }
     Ok(written)
+}
+
+/// 第二段階の動作確認用デモ一式（権利問題の無い合成素材）: 棒人形 PMX・ダンス VMD・合成曲 WAV・LRC・プロジェクト。
+pub fn write_stage_demo(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fs::create_dir_all(dir)?;
+    let mut out = Vec::new();
+    let mut put = |name: &str, bytes: Vec<u8>| -> std::io::Result<()> {
+        let p = dir.join(name);
+        fs::write(&p, bytes)?;
+        out.push(p);
+        Ok(())
+    };
+    put("test_figure.pmx", model_engine::writer::test_figure_pmx())?;
+    put(
+        "test_dance.vmd",
+        model_engine::writer::encode_vmd_motion(&model_engine::writer::test_dance_motion_beats(96)),
+    )?;
+    put("test_song.wav", synth_song())?;
+    put(
+        "test_song.lrc",
+        "[00:08.00]光の街に 立つ\n[00:12.00]まだ見ぬ 明日へ\n[00:16.00]響け この声よ\n[00:20.00]世界に 届け\n[00:32.00]もう一度 歌おう\n[00:38.00]Lucid Stage\n[00:44.00]\n".as_bytes().to_vec(),
+    )?;
+    put(
+        "demo.toml",
+        "[song]\naudio = \"test_song.wav\"\nlrc = \"test_song.lrc\"\n\n[model]\npmx = \"test_figure.pmx\"\nmotion = [\"test_dance.vmd\"]\n\n[camera]\nauto = true\n\n[look]\ntheme = \"miku\"\n\n[lyrics]\nmode = \"on\"\n\n[export]\nout = \"output/demo.mp4\"\n"
+            .as_bytes()
+            .to_vec(),
+    )?;
+    Ok(out)
+}
+
+/// 48 秒・120 BPM の合成曲（イントロ / Aメロ / サビ / 間奏 / ラスサビ / アウトロ）を 16 bit WAV で作る。
+fn synth_song() -> Vec<u8> {
+    let rate = 44_100u32;
+    let secs = 48.0f32;
+    let n = (rate as f32 * secs) as usize;
+    let mut pcm = vec![0f32; n];
+    let beat = 0.5f32;
+    let chords = [
+        [220.0, 277.18, 329.63],
+        [196.0, 246.94, 293.66],
+        [174.61, 220.0, 261.63],
+        [196.0, 246.94, 293.66],
+    ];
+    for (i, v) in pcm.iter_mut().enumerate() {
+        let t = i as f32 / rate as f32;
+        let (pad, drums, lead) = match t {
+            t if t < 8.0 => (0.25, 0.0, 0.0),
+            t if t < 16.0 => (0.3, 0.6, 0.0),
+            t if t < 24.0 => (0.45, 1.0, 0.5),
+            t if t < 32.0 => (0.18, 0.0, 0.0),
+            t if t < 44.0 => (0.5, 1.0, 0.7),
+            _ => (0.2, 0.0, 0.0),
+        };
+        let bar = ((t / (beat * 4.0)) as usize) % 4;
+        let c = chords[bar];
+        let mut s: f32 = c
+            .iter()
+            .map(|f| (t * f * std::f32::consts::TAU).sin())
+            .sum::<f32>()
+            * pad
+            * 0.12;
+        if lead > 0.0 {
+            // ノコギリ波の主旋律
+            let f = c[(t / beat) as usize % 3] * 2.0;
+            s += ((t * f).fract() * 2.0 - 1.0) * lead * 0.08;
+        }
+        let tb = t % beat;
+        if drums > 0.0 {
+            s += (tb * 55.0 * std::f32::consts::TAU * (1.0 - tb * 3.0)).sin()
+                * (-tb * 18.0).exp()
+                * drums
+                * 0.6;
+            let ts = (t + beat) % (beat * 2.0);
+            let noise = ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 32768.0 - 1.0;
+            s += noise * (-ts * 25.0).exp() * drums * 0.25;
+        }
+        *v = s.clamp(-1.0, 1.0);
+    }
+    let mut o = Vec::with_capacity(44 + n * 2);
+    let data_len = (n * 2) as u32;
+    o.extend(b"RIFF");
+    o.extend((36 + data_len).to_le_bytes());
+    o.extend(b"WAVEfmt ");
+    o.extend(16u32.to_le_bytes());
+    o.extend(1u16.to_le_bytes());
+    o.extend(1u16.to_le_bytes());
+    o.extend(rate.to_le_bytes());
+    o.extend((rate * 2).to_le_bytes());
+    o.extend(2u16.to_le_bytes());
+    o.extend(16u16.to_le_bytes());
+    o.extend(b"data");
+    o.extend(data_len.to_le_bytes());
+    for v in pcm {
+        o.extend(((v * 32767.0) as i16).to_le_bytes());
+    }
+    o
 }

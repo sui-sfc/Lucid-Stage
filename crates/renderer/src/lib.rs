@@ -14,6 +14,7 @@ pub mod export_mf;
 pub mod geometry;
 pub mod lyric_wall;
 pub mod scene;
+pub mod stage;
 pub mod silhouette;
 pub mod theme;
 
@@ -66,6 +67,30 @@ mod tests {
         validator
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name} validation failed: {e}"));
+    }
+
+    #[test]
+    fn stage_shaders_validate_with_naga() {
+        let common = include_str!("shaders/stage/common.wgsl");
+        let post = include_str!("shaders/stage/post.wgsl");
+        let encode = "fn encode_out(c: vec3<f32>) -> vec3<f32> { return c; }";
+        let sources = [
+            format!("{common}\n{}", include_str!("shaders/stage/model.wgsl")),
+            format!("{common}\n{}", include_str!("shaders/stage/city.wgsl")),
+            format!("{common}\n{}", include_str!("shaders/stage/lyric.wgsl")),
+            format!("{encode}\n{post}"),
+            include_str!("shaders/stage/nv12.wgsl").to_string(),
+        ];
+        for src in sources {
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .expect("stage shader validation failed");
+        }
     }
 
     #[test]

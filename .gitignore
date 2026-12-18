@@ -5,3 +5,4 @@ output/
 *.png
 *.mp4
 .lucid-stage-cache/
+stage-demo/
