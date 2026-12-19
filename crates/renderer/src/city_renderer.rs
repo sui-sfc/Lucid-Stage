@@ -8,7 +8,7 @@ use camera_engine::EvaluatedCamera;
 use stage_score::StageCue;
 use wgpu::util::DeviceExt;
 
-use crate::city_geometry::{CityPoint, CitySeg, CityVertex, LyricFacade, ScanCityGeometry};
+use crate::city_geometry::{CityPoint, CitySeg, CityVertex, ScanCityGeometry};
 use crate::lyric_wall::LyricWallRenderer;
 use crate::pmx_model::{ModelGpu, ModelLook, ModelPose};
 use crate::scene::SceneRenderer;
@@ -112,7 +112,6 @@ pub struct StageRenderer {
     silhouette_vb: wgpu::Buffer,
     silhouette_count: u32,
 
-    lyric_facades: Vec<LyricFacade>,
     lyric_wall: LyricWallRenderer,
 
     model: Option<ModelGpu>,
@@ -611,7 +610,6 @@ impl StageRenderer {
         );
         let depth_view = create_depth_view(device, w, h);
 
-        let lyric_facades = city_geom.lyric_facades.clone();
         let city_face_count = city_geom.face_vertices.len() as u32;
         let city_seg_count = city_geom.segs.len() as u32;
         let city_point_count = city_geom.points.len() as u32;
@@ -646,7 +644,6 @@ impl StageRenderer {
             silhouette_bg,
             silhouette_vb,
             silhouette_count: sil.len() as u32,
-            lyric_facades,
             lyric_wall,
             model: None,
             model_posed: false,
@@ -806,8 +803,6 @@ impl StageRenderer {
             cue.active_lyric.as_ref().is_some_and(|lyric| {
                 self.lyric_wall.prepare(
                     queue,
-                    &self.lyric_facades,
-                    camera,
                     lyric,
                     self.width,
                     self.height,

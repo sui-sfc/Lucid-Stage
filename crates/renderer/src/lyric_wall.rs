@@ -1,18 +1,21 @@
-//! ビル側面への 3D 歌詞テクスチャラスタライズ＆描画（仕様書 4 節）。
+//! 歌詞の字幕描画（仕様書 4 節）。
 //!
-//! `cosmic-text` で日本語・英語の歌詞を白固定でテクスチャへ描き、
-//! `select_lyric_facade` が選んだカメラ正面寄り・中央セーフゾーン外のビル側面クワッドへ投影する。
+//! `cosmic-text` で日本語・英語の歌詞を白固定でテクスチャへ描き、画面下中央に字幕として重ねる。
+//! （以前はビル側面に貼っていた。読みやすさのため字幕に変更）
 
 use bytemuck::{Pod, Zeroable};
-use camera_engine::EvaluatedCamera;
+use glam::Vec3;
 use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 use stage_score::ActiveLyric;
 
-use crate::city_geometry::{LyricFacade, select_lyric_facade};
 use crate::city_renderer::STAGE_DEPTH_FORMAT;
 
 const TEX_W: u32 = 1024;
 const TEX_H: u32 = 256;
+/// 字幕の横幅の半分（NDC。1.0 で画面幅いっぱい）
+const SUBTITLE_WIDTH: f32 = 0.36;
+/// 字幕の下端の位置（画面の高さに対する割合）
+const SUBTITLE_BOTTOM: f32 = 0.05;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -197,8 +200,6 @@ impl LyricWallRenderer {
     pub fn prepare(
         &mut self,
         queue: &wgpu::Queue,
-        facades: &[LyricFacade],
-        camera: &EvaluatedCamera,
         lyric: &ActiveLyric,
         width: u32,
         height: u32,
@@ -237,18 +238,17 @@ impl LyricWallRenderer {
             self.cached_line = Some((lyric.line_index, lyric.text.clone()));
         }
 
-        let facade = select_lyric_facade(facades, camera, width, height);
-
-        // 確からしさが低い行はサイズも小さく抑える（仕様書 4 節）
-        let conf_scale = 0.65 + 0.35 * lyric.confidence.clamp(0.0, 1.0);
-        let hw = facade.width * 0.5 * conf_scale;
-        let hh = (facade.width * 0.25 * 0.5).min(facade.height * 0.5) * conf_scale;
-        let p_center = facade.center + facade.normal * 0.45;
-
-        let tl = p_center - facade.right * hw + facade.up * hh;
-        let tr = p_center + facade.right * hw + facade.up * hh;
-        let br = p_center + facade.right * hw - facade.up * hh;
-        let bl = p_center - facade.right * hw - facade.up * hh;
+        // 画面下中央の字幕（NDC で配置）。確からしさが低い行は小さく抑える（仕様書 4 節）
+        let conf_scale = 0.75 + 0.25 * lyric.confidence.clamp(0.0, 1.0);
+        let aspect = width.max(1) as f32 / height.max(1) as f32;
+        let hw = SUBTITLE_WIDTH * conf_scale;
+        let hh = hw * aspect * (TEX_H as f32 / TEX_W as f32);
+        let cy = -1.0 + SUBTITLE_BOTTOM * 2.0 + hh;
+        let z = 0.0;
+        let tl = Vec3::new(-hw, cy + hh, z);
+        let tr = Vec3::new(hw, cy + hh, z);
+        let br = Vec3::new(hw, cy - hh, z);
+        let bl = Vec3::new(-hw, cy - hh, z);
 
         let verts = [
             LyricVertex {
@@ -279,7 +279,7 @@ impl LyricWallRenderer {
         queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&verts));
 
         let uniform = LyricUniform {
-            view_proj: camera.view_proj.to_cols_array_2d(),
+            view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
             params: [lyric.alpha, lyric.confidence, lyric.progress, 0.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));

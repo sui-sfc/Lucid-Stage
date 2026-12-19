@@ -42,7 +42,7 @@ fn fs_lyric(in: VertexOut) -> @location(0) vec4<f32> {
     let edge_y = smoothstep(0.0, 0.08, in.uv.y) * smoothstep(1.0, 0.92, in.uv.y);
     let frame_mask = edge_x * edge_y;
 
-    let backdrop_alpha = 0.56 * frame_mask * u_lyric.params.x;
+    let backdrop_alpha = 0.38 * frame_mask * u_lyric.params.x;
     let glyph_alpha = sample.a * u_lyric.params.x;
 
     // 歌詞は白固定。背景プレートは暗色で文字を引き立てる

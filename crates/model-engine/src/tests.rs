@@ -119,3 +119,19 @@ fn physics_bone_stays_bounded() {
         assert!(hair.w_axis.truncate().is_finite());
     }
 }
+
+#[test]
+fn physics_hair_swings_with_motion() {
+    let m = figure();
+    let motion = test_dance_motion();
+    let mut a = Animator::new(&m, &motion);
+    let mut max_dev = 0.0f32;
+    for f in 0..240 {
+        a.evaluate(f as f64);
+        let rel = a.bone_global(4).inverse() * a.bone_global(20);
+        let (_, r, _) = rel.to_scale_rotation_translation();
+        max_dev = max_dev.max(r.angle_between(glam::Quat::IDENTITY));
+    }
+    // 頭が動くと髪は慣性で遅れてなびく
+    assert!(max_dev > 0.1, "hair barely moved: {max_dev}");
+}

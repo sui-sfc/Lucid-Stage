@@ -11,10 +11,12 @@ use crate::pmx::{MorphKind, PmxModel, RigidMode, bone_flags};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PhysicsConfig {
     pub enabled: bool,
-    /// バネの強さ（大きいほど元の姿勢へ早く戻る）
+    /// 元の姿勢へ戻るバネの強さ（1/s²。小さいほどゆっくり大きくなびく）
     pub stiffness: f32,
-    /// 減衰（大きいほど揺れが早く収まる）
+    /// 速度の減衰（1/s。大きいほど揺れが早く収まる）
     pub damping: f32,
+    /// 重力（MMD 単位/s²、下向き）
+    pub gravity: f32,
     /// 元の姿勢からずれてよい最大角（ラジアン）。めり込み・暴れを抑える
     pub max_angle: f32,
     /// 体の剛体（脚・腰など）との衝突。スカートや髪が体を貫通しないように押し出す
@@ -25,9 +27,10 @@ impl Default for PhysicsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            stiffness: 120.0,
-            damping: 14.0,
-            max_angle: 0.45,
+            stiffness: 55.0,
+            damping: 3.5,
+            gravity: 30.0,
+            max_angle: 0.9,
             collisions: true,
         }
     }
@@ -58,10 +61,11 @@ impl Default for BoneState {
     }
 }
 
+/// 物理ボーンの先端（質点）。体が動くと慣性で遅れてついてくるので、髪やスカートがなびく。
 #[derive(Debug, Clone, Copy)]
-struct Spring {
-    rot: Quat,
-    vel: Vec3,
+struct Tip {
+    pos: Vec3,
+    prev: Vec3,
 }
 
 /// 1 フレーム分の評価結果。
@@ -93,7 +97,9 @@ pub struct Animator {
     positions: Vec<Vec3>,
     morph_weights: Vec<f32>,
     last_morph_weights: Vec<f32>,
-    springs: Vec<Option<Spring>>,
+    tips: Vec<Option<Tip>>,
+    /// 物理ボーンの先端の向きと長さ（ボーンの初期姿勢の座標系）
+    tail_local: Vec<Vec3>,
     colliders: Vec<crate::collision::Body>,
     collider_world: Vec<Mat4>,
     dynamic_bodies: Vec<Option<crate::collision::Body>>,
@@ -151,6 +157,21 @@ impl Animator {
         }
         let base_positions: Vec<Vec3> = model.vertices.iter().map(|v| v.position).collect();
         let (colliders, dynamic_bodies) = crate::collision::build(model);
+        let tail_local = (0..n)
+            .map(|i| {
+                let child = (0..n).find(|&j| model.bones[j].parent == i as i32);
+                let t = match (child, &dynamic_bodies[i]) {
+                    (Some(j), _) => model.bones[j].position - model.bones[i].position,
+                    (None, Some(b)) => b.offset.w_axis.truncate() * 2.0,
+                    _ => Vec3::ZERO,
+                };
+                if t.length_squared() > 1e-6 {
+                    t
+                } else {
+                    Vec3::new(0.0, -1.0, 0.0)
+                }
+            })
+            .collect();
         Self {
             collider_world: vec![Mat4::IDENTITY; colliders.len()],
             colliders,
@@ -171,7 +192,8 @@ impl Animator {
             base_positions,
             morph_weights: vec![0.0; model.morphs.len()],
             last_morph_weights: vec![f32::NAN; model.morphs.len()],
-            springs: vec![None; n],
+            tips: vec![None; n],
+            tail_local,
             last_frame: None,
             last_changed: true,
             physics: PhysicsConfig::default(),
@@ -181,7 +203,7 @@ impl Animator {
 
     /// 物理の状態を捨てる（シーク時）。
     pub fn reset_physics(&mut self) {
-        self.springs.iter_mut().for_each(|s| *s = None);
+        self.tips.iter_mut().for_each(|s| *s = None);
         self.last_frame = None;
     }
 
@@ -473,8 +495,8 @@ impl Animator {
         }
     }
 
-    /// 物理ボーンを、FK の姿勢へ戻るバネとして動かす。角度上限で破綻を防ぎ、
-    /// 体の剛体にめり込んだら根元を中心に回して押し出す。
+    /// 物理ボーンの先端を、慣性・重力・元の姿勢へのバネで動かす（体の動きに遅れてなびく）。
+    /// 角度上限で破綻を防ぎ、体の剛体にめり込んだら根元を中心に回して押し出す。
     fn simulate(&mut self, dt: f32) {
         let order = self.order_pre.clone();
         let cfg = self.physics;
@@ -494,50 +516,54 @@ impl Animator {
             }
             // 親（物理で動いたかもしれない）基準での本来の姿勢
             let fk = self.parent_global(i) * self.state[i].local;
-            let (_, target_rot, head) = fk.to_scale_rotation_translation();
-            let spring = self.springs[i].get_or_insert(Spring {
-                rot: target_rot,
-                vel: Vec3::ZERO,
+            let (_, fk_rot, head) = fk.to_scale_rotation_translation();
+            let tail = self.tail_local[i];
+            let len = tail.length();
+            let fk_tip = head + fk_rot * tail;
+            let tip = self.tips[i].get_or_insert(Tip {
+                pos: fk_tip,
+                prev: fk_tip,
             });
             if dt > 0.0 {
-                let err = (target_rot * spring.rot.inverse()).normalize();
-                let err = if err.w < 0.0 { -err } else { err };
-                let e = err.to_scaled_axis();
+                // 先端を質点として動かす（ベルレ積分）: 慣性 + 元の姿勢へのバネ + 重力
                 let steps = (dt / (1.0 / 120.0)).ceil().max(1.0) as u32;
                 let h = dt / steps as f32;
-                let mut e = e;
+                let keep = (1.0 - cfg.damping * h).clamp(0.0, 1.0);
                 for _ in 0..steps {
-                    spring.vel += (e * cfg.stiffness - spring.vel * cfg.damping) * h;
-                    let d = Quat::from_scaled_axis(spring.vel * h);
-                    spring.rot = (d * spring.rot).normalize();
-                    let err = (target_rot * spring.rot.inverse()).normalize();
-                    e = if err.w < 0.0 { -err } else { err }.to_scaled_axis();
-                }
-                let dev = e.length();
-                if dev > cfg.max_angle {
-                    // 上限を超えた分は本来の姿勢へ引き戻し、速度も弱める
-                    let back = Quat::from_scaled_axis(e * (1.0 - cfg.max_angle / dev));
-                    spring.rot = (back * spring.rot).normalize();
-                    spring.vel *= 0.5;
+                    let acc = (fk_tip - tip.pos) * cfg.stiffness - Vec3::Y * cfg.gravity;
+                    let next = tip.pos + (tip.pos - tip.prev) * keep + acc * h * h;
+                    tip.prev = tip.pos;
+                    tip.pos = head + (next - head).normalize_or(fk_tip - head) * len;
                 }
             } else {
-                spring.rot = target_rot;
-                spring.vel = Vec3::ZERO;
+                tip.pos = fk_tip;
+                tip.prev = fk_tip;
+            }
+            // 先端の向きからボーンの回転を決め、元の姿勢からのずれを上限で抑える
+            let fk_dir = (fk_tip - head) / len;
+            let dir = ((tip.pos - head) / len).normalize_or(fk_dir);
+            let mut rot = (Quat::from_rotation_arc(fk_dir, dir) * fk_rot).normalize();
+            let dev = fk_rot.angle_between(rot);
+            if dev > cfg.max_angle {
+                rot = fk_rot.slerp(rot, cfg.max_angle / dev);
             }
             if collide && let Some(body) = &self.dynamic_bodies[i] {
-                let fixed = crate::collision::resolve(
+                rot = crate::collision::resolve(
                     body,
-                    spring.rot,
+                    rot,
                     head,
                     &self.colliders,
                     &self.collider_world,
                 );
-                if fixed != spring.rot {
-                    spring.rot = fixed;
-                    spring.vel *= 0.5;
-                }
             }
-            self.state[i].global = Mat4::from_rotation_translation(spring.rot, head);
+            let fixed_tip = head + rot * tail;
+            if (fixed_tip - tip.pos).length_squared() > 1e-8 {
+                // 押し戻された分は速度も弱める（めり込み → 跳ね返りの振動を防ぐ）
+                let vel = tip.pos - tip.prev;
+                tip.pos = fixed_tip;
+                tip.prev = fixed_tip - vel * 0.5;
+            }
+            self.state[i].global = Mat4::from_rotation_translation(rot, head);
         }
     }
 }
