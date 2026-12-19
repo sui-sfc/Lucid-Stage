@@ -17,8 +17,12 @@ pub struct PhysicsConfig {
     pub damping: f32,
     /// 重力（MMD 単位/s²、下向き）
     pub gravity: f32,
-    /// 元の姿勢からずれてよい最大角（ラジアン）。めり込み・暴れを抑える
+    /// 元の姿勢からずれてよい最大角（ラジアン、1 ボーンあたり）。めり込み・暴れを抑える
     pub max_angle: f32,
+    /// 根元の移動に先端が付いていく割合（0..1）。大きいほど体の速い動きで髪が跳ねない
+    pub follow: f32,
+    /// 先端の最大速度（ボーン長/秒）。振り回しで髪が舞い上がるのを防ぐ
+    pub max_speed: f32,
     /// 体の剛体（脚・腰など）との衝突。スカートや髪が体を貫通しないように押し出す
     pub collisions: bool,
 }
@@ -28,9 +32,11 @@ impl Default for PhysicsConfig {
         Self {
             enabled: true,
             stiffness: 55.0,
-            damping: 3.5,
-            gravity: 30.0,
-            max_angle: 0.9,
+            damping: 6.0,
+            gravity: 70.0,
+            max_angle: 0.45,
+            follow: 0.6,
+            max_speed: 14.0,
             collisions: true,
         }
     }
@@ -66,6 +72,8 @@ impl Default for BoneState {
 struct Tip {
     pos: Vec3,
     prev: Vec3,
+    /// 前のフレームの根元の位置
+    head: Vec3,
 }
 
 /// 1 フレーム分の評価結果。
@@ -523,15 +531,22 @@ impl Animator {
             let tip = self.tips[i].get_or_insert(Tip {
                 pos: fk_tip,
                 prev: fk_tip,
+                head,
             });
             if dt > 0.0 {
+                // 根元の移動の一部は先端も一緒に運ぶ（ジャンプ・ターンで髪が置き去りにならない）
+                let carry = (head - tip.head) * cfg.follow;
+                tip.pos += carry;
+                tip.prev += carry;
                 // 先端を質点として動かす（ベルレ積分）: 慣性 + 元の姿勢へのバネ + 重力
                 let steps = (dt / (1.0 / 120.0)).ceil().max(1.0) as u32;
                 let h = dt / steps as f32;
                 let keep = (1.0 - cfg.damping * h).clamp(0.0, 1.0);
                 for _ in 0..steps {
                     let acc = (fk_tip - tip.pos) * cfg.stiffness - Vec3::Y * cfg.gravity;
-                    let next = tip.pos + (tip.pos - tip.prev) * keep + acc * h * h;
+                    let max_step = cfg.max_speed * len * h;
+                    let vel = ((tip.pos - tip.prev) * keep).clamp_length_max(max_step);
+                    let next = tip.pos + vel + acc * h * h;
                     tip.prev = tip.pos;
                     tip.pos = head + (next - head).normalize_or(fk_tip - head) * len;
                 }
@@ -539,6 +554,7 @@ impl Animator {
                 tip.pos = fk_tip;
                 tip.prev = fk_tip;
             }
+            tip.head = head;
             // 先端の向きからボーンの回転を決め、元の姿勢からのずれを上限で抑える
             let fk_dir = (fk_tip - head) / len;
             let dir = ((tip.pos - head) / len).normalize_or(fk_dir);
