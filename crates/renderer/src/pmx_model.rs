@@ -1,16 +1,70 @@
-//! PMX モデルの GPU 資源（頂点・材質・テクスチャ）と描画。
+//! PMX モデルの GPU 資源（頂点・材質・テクスチャ・ボーン行列）と描画。
+//!
+//! `StageRenderer`（SCAN CITY）の深度テスト付きオーバーレイパスで、シルエットの代わりに描く。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use camera_engine::EvaluatedCamera;
+use glam::{Mat4, Vec3};
 use model_engine::PmxModel;
 use model_engine::pmx::{SphereMode, Toon, material_flags};
 use tracing::warn;
 use wgpu::util::DeviceExt;
 
-use super::{ALPHA_BLEND, HDR_FORMAT, depth_state, msaa, shader};
+use crate::city_renderer::STAGE_DEPTH_FORMAT;
+
+/// 光の来る方向（Lucid 右手系）。MMD の既定照明 (-0.5, -1, 0.5) の逆向きを z 反転したもの。
+pub const LIGHT_DIR: Vec3 = Vec3::new(0.5, 1.0, 0.5);
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Globals {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    light_dir: [f32; 4],
+    accent_color: [f32; 4],
+    model_params: [f32; 4],
+    screen: [f32; 4],
+}
+
+/// 1 フレーム分のモデルの姿勢（`model_engine::Animator::evaluate` の結果）。
+pub struct ModelPose<'a> {
+    pub skin: &'a [Mat4],
+    pub positions: &'a [Vec3],
+    pub positions_changed: bool,
+}
+
+/// モデルの見た目の調整値。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelLook {
+    pub brightness: f32,
+    /// 背景のネオンに馴染ませる縁の光の強さ
+    pub rim: f32,
+    /// 床に落ちる影の濃さ
+    pub shadow: f32,
+}
+
+impl Default for ModelLook {
+    fn default() -> Self {
+        Self {
+            brightness: 1.0,
+            rim: 0.25,
+            shadow: 0.45,
+        }
+    }
+}
+
+fn depth_state(write: bool, compare: wgpu::CompareFunction) -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: STAGE_DEPTH_FORMAT,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(compare),
+        stencil: Default::default(),
+        bias: Default::default(),
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -45,13 +99,15 @@ struct GpuMaterial {
 struct Pipelines {
     main_cull: wgpu::RenderPipeline,
     main_both: wgpu::RenderPipeline,
-    mirror_cull: wgpu::RenderPipeline,
-    mirror_both: wgpu::RenderPipeline,
     edge: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
 }
 
 pub struct ModelGpu {
+    globals_buf: wgpu::Buffer,
+    bone_buf: wgpu::Buffer,
+    globals_bg: wgpu::BindGroup,
+    srgb_out: bool,
     pos_buf: wgpu::Buffer,
     static_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
@@ -162,7 +218,7 @@ impl ModelGpu {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        globals_bgl: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
         model: &PmxModel,
         dir: &Path,
     ) -> Self {
@@ -356,8 +412,55 @@ impl ModelGpu {
             start += m.index_count;
         }
 
+        let storage = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let uniform = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("model_globals_bgl"),
+            entries: &[bgl_entry(0, uniform), bgl_entry(1, storage)],
+        });
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("model_globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bone_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("model_bones"),
+            contents: bytemuck::cast_slice(&vec![
+                Mat4::IDENTITY.to_cols_array_2d();
+                model.bones.len().max(1)
+            ]),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("model_globals_bg"),
+            layout: &globals_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bone_buf.as_entire_binding(),
+                },
+            ],
+        });
+
         Self {
-            pipelines: Pipelines::new(device, globals_bgl, &mat_bgl),
+            pipelines: Pipelines::new(device, &globals_bgl, &mat_bgl, color_format),
+            globals_buf,
+            bone_buf,
+            globals_bg,
+            srgb_out: color_format.is_srgb(),
             pos_buf,
             static_buf,
             index_buf,
@@ -371,10 +474,47 @@ impl ModelGpu {
         self.bones.max(1)
     }
 
-    pub(crate) fn update_positions(&self, queue: &wgpu::Queue, positions: &[Vec3], changed: bool) {
-        if changed {
-            queue.write_buffer(&self.pos_buf, 0, bytemuck::cast_slice(positions));
+    /// 姿勢（ボーン行列とモーフ後の頂点位置）を GPU へ送る。
+    pub(crate) fn upload_pose(&self, queue: &wgpu::Queue, pose: &ModelPose<'_>) {
+        let n = self.bone_count().min(pose.skin.len());
+        let mats: Vec<[[f32; 4]; 4]> = pose.skin[..n].iter().map(Mat4::to_cols_array_2d).collect();
+        queue.write_buffer(&self.bone_buf, 0, bytemuck::cast_slice(&mats));
+        if pose.positions_changed {
+            queue.write_buffer(&self.pos_buf, 0, bytemuck::cast_slice(pose.positions));
         }
+    }
+
+    /// カメラと見た目を GPU へ送る。描画パスを始める前に呼ぶ。
+    pub(crate) fn upload_frame(
+        &self,
+        queue: &wgpu::Queue,
+        camera: &EvaluatedCamera,
+        look: ModelLook,
+        accent: [f32; 3],
+        intensity: f32,
+        size: (u32, u32),
+    ) {
+        let globals = Globals {
+            view_proj: camera.view_proj.to_cols_array_2d(),
+            camera_pos: camera.state.camera_position.extend(1.0).to_array(),
+            light_dir: LIGHT_DIR.normalize().extend(0.0).to_array(),
+            accent_color: [accent[0], accent[1], accent[2], 1.0],
+            model_params: [look.brightness, look.rim, look.shadow, intensity],
+            screen: [
+                size.0 as f32,
+                size.1 as f32,
+                if self.srgb_out { 1.0 } else { 0.0 },
+                0.0,
+            ],
+        };
+        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+    }
+
+    /// 床への影 → 本体 → 輪郭線の順に描く。影の重なりはステンシルで 1 回だけ塗る。
+    pub(crate) fn draw_overlay<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        pass.set_bind_group(0, &self.globals_bg, &[]);
+        self.draw_shadow(pass);
+        self.draw(pass);
     }
 
     fn bind<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
@@ -384,7 +524,7 @@ impl ModelGpu {
     }
 
     /// 材質順に描き（MMD と同じ半透明の重なり）、最後に輪郭線を描く。
-    pub(crate) fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+    fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         self.bind(pass);
         for m in self.materials.iter().filter(|m| m.visible && m.count > 0) {
             pass.set_pipeline(if m.double_sided {
@@ -406,20 +546,7 @@ impl ModelGpu {
         }
     }
 
-    pub(crate) fn draw_mirror<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        self.bind(pass);
-        for m in self.materials.iter().filter(|m| m.visible && m.count > 0) {
-            pass.set_pipeline(if m.double_sided {
-                &self.pipelines.mirror_both
-            } else {
-                &self.pipelines.mirror_cull
-            });
-            pass.set_bind_group(1, &m.bind_group, &[]);
-            pass.draw_indexed(m.start..m.start + m.count, 0, 0..1);
-        }
-    }
-
-    pub(crate) fn draw_shadow<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+    fn draw_shadow<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         self.bind(pass);
         pass.set_pipeline(&self.pipelines.shadow);
         pass.set_stencil_reference(0);
@@ -459,12 +586,9 @@ impl Pipelines {
         device: &wgpu::Device,
         globals: &wgpu::BindGroupLayout,
         mat: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
     ) -> Self {
-        let module = shader(
-            device,
-            "model.wgsl",
-            include_str!("../shaders/stage/model.wgsl"),
-        );
+        let module = device.create_shader_module(wgpu::include_wgsl!("shaders/pmx_model.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("model_layout"),
             bind_group_layouts: &[Some(globals), Some(mat)],
@@ -502,14 +626,14 @@ impl Pipelines {
                     ..Default::default()
                 },
                 depth_stencil: Some(depth),
-                multisample: msaa(),
+                multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
-                        blend: Some(ALPHA_BLEND),
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -517,9 +641,8 @@ impl Pipelines {
                 cache: None,
             })
         };
-        // PMX の面は z 反転後に時計回りが表になる。鏡像はさらに y を反転するので逆になる
+        // PMX の面は z 反転後に時計回りが表になる
         let cw = wgpu::FrontFace::Cw;
-        let ccw = wgpu::FrontFace::Ccw;
         let less = depth_state(true, wgpu::CompareFunction::LessEqual);
         let mut shadow_depth = depth_state(false, wgpu::CompareFunction::LessEqual);
         let face = wgpu::StencilFaceState {
@@ -548,14 +671,6 @@ impl Pipelines {
                 less.clone(),
             ),
             main_both: make("vs_main", "fs_main", None, cw, less.clone()),
-            mirror_cull: make(
-                "vs_mirror",
-                "fs_mirror",
-                Some(wgpu::Face::Back),
-                ccw,
-                less.clone(),
-            ),
-            mirror_both: make("vs_mirror", "fs_mirror", None, ccw, less.clone()),
             edge: make("vs_edge", "fs_edge", Some(wgpu::Face::Front), cw, less),
             shadow: make("vs_shadow", "fs_shadow", None, cw, shadow_depth),
         }

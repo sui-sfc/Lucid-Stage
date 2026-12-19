@@ -1,4 +1,4 @@
-//! Rendering Engine: SCAN CITY 3D 都市背景、ビル側面歌詞、シルエットプレビュー、
+//! Rendering Engine: SCAN CITY 3D 都市背景、ビル側面歌詞、PMX モデル（またはシルエット）、
 //! P0 検証シーン、PNG 連番キャプチャ、および MP4 書き出し。
 //!
 //! VMD バイナリ構造には一切依存せず、`camera-engine` の `EvaluatedCamera` と
@@ -13,8 +13,8 @@ pub mod export_ffmpeg;
 pub mod export_mf;
 pub mod geometry;
 pub mod lyric_wall;
+pub mod pmx_model;
 pub mod scene;
-pub mod stage;
 pub mod silhouette;
 pub mod theme;
 
@@ -25,7 +25,7 @@ pub use capture::{OFFSCREEN_COLOR_FORMAT, OffscreenPngRenderer, frame_png_path};
 pub use city_geometry::{
     CityPoint, CitySeg, CityVertex, LyricFacade, ScanCityGeometry, select_lyric_facade,
 };
-pub use city_renderer::StageRenderer;
+pub use city_renderer::{STAGE_DEPTH_FORMAT, StageRenderer};
 pub use export::{
     LyricsExportMode, Mp4Backend, Mp4ExportConfig, Pcm16Audio, VideoSink, dual_lyrics_mp4_paths,
     open_mp4_sink, rgba8_to_nv12_bt709,
@@ -33,6 +33,7 @@ pub use export::{
 pub use geometry::{
     DebugSceneGeometry, REFERENCE_POINTS_MMD, SceneVertex, build_target_marker_lines,
 };
+pub use pmx_model::{LIGHT_DIR, ModelGpu, ModelLook, ModelPose};
 pub use scene::{CLEAR_COLOR, DEPTH_FORMAT, SceneRenderer};
 pub use theme::{SceneMode, StageRenderOptions, StageTheme};
 
@@ -70,30 +71,6 @@ mod tests {
     }
 
     #[test]
-    fn stage_shaders_validate_with_naga() {
-        let common = include_str!("shaders/stage/common.wgsl");
-        let post = include_str!("shaders/stage/post.wgsl");
-        let encode = "fn encode_out(c: vec3<f32>) -> vec3<f32> { return c; }";
-        let sources = [
-            format!("{common}\n{}", include_str!("shaders/stage/model.wgsl")),
-            format!("{common}\n{}", include_str!("shaders/stage/city.wgsl")),
-            format!("{common}\n{}", include_str!("shaders/stage/lyric.wgsl")),
-            format!("{encode}\n{post}"),
-            include_str!("shaders/stage/nv12.wgsl").to_string(),
-        ];
-        for src in sources {
-            let module = naga::front::wgsl::parse_str(&src)
-                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
-            naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::all(),
-            )
-            .validate(&module)
-            .expect("stage shader validation failed");
-        }
-    }
-
-    #[test]
     fn all_wgsl_shaders_validate_with_naga() {
         validate_wgsl("scene.wgsl", include_str!("shaders/scene.wgsl"));
         validate_wgsl("city.wgsl", include_str!("shaders/city.wgsl"));
@@ -102,6 +79,7 @@ mod tests {
         validate_wgsl("silhouette.wgsl", include_str!("shaders/silhouette.wgsl"));
         validate_wgsl("lyric_wall.wgsl", include_str!("shaders/lyric_wall.wgsl"));
         validate_wgsl("nv12.wgsl", include_str!("shaders/nv12.wgsl"));
+        validate_wgsl("pmx_model.wgsl", include_str!("shaders/pmx_model.wgsl"));
     }
 
     #[test]

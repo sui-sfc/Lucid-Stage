@@ -11,18 +11,9 @@ camera-engine = { path = "../camera-engine" }
 model-engine = { path = "../model-engine" }
 stage-score = { path = "../stage-score" }
 renderer = { path = "../renderer" }
-stage-director = { path = "../stage-director" }
-lucid-core = { git = "https://github.com/sui-sfc/Lucid", rev = "98ef35af2f7fdc510a2f640cd7ceb3b1f232f330", default-features = false }
-bytemuck.workspace = true
-cpal = "0.18"
 glam.workspace = true
-image.workspace = true
 pollster.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu.workspace = true
 winit.workspace = true
-
-# 動画の書き出し (Media Foundation: H.264 + AAC。GPU のハードウェアエンコーダーを使う)
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }

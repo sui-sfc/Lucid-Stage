@@ -140,6 +140,19 @@ impl OffscreenPngRenderer {
         &self.adapter_info
     }
 
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// PMX モデルの設定・姿勢の更新用。
+    pub fn stage_mut(&mut self) -> &mut StageRenderer {
+        &mut self.stage
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }

@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 camera-engine = { path = "../camera-engine" }
 model-engine = { path = "../model-engine" }
-ab_glyph = "0.2"
 stage-score = { path = "../stage-score" }
 bytemuck.workspace = true
 cosmic-text.workspace = true

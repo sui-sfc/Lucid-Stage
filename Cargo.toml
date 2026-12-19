@@ -4,7 +4,6 @@ members = [
     "crates/vmd-core",
     "crates/camera-engine",
     "crates/model-engine",
-    "crates/stage-director",
     "crates/stage-score",
     "crates/renderer",
     "crates/viewer",

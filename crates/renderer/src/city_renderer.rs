@@ -10,11 +10,14 @@ use wgpu::util::DeviceExt;
 
 use crate::city_geometry::{CityPoint, CitySeg, CityVertex, LyricFacade, ScanCityGeometry};
 use crate::lyric_wall::LyricWallRenderer;
-use crate::scene::{DEPTH_FORMAT, SceneRenderer};
+use crate::pmx_model::{ModelGpu, ModelLook, ModelPose};
+use crate::scene::SceneRenderer;
 use crate::silhouette::build_performer_silhouette;
 use crate::theme::{SceneMode, StageRenderOptions};
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// 都市・歌詞・シルエット・PMX モデルが共有する深度（ステンシルは PMX の床影の重なり防止用）。
+pub const STAGE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 const TRAIN_BUF_CAPACITY: usize = 128;
 
 #[repr(C)]
@@ -111,6 +114,11 @@ pub struct StageRenderer {
 
     lyric_facades: Vec<LyricFacade>,
     lyric_wall: LyricWallRenderer,
+
+    model: Option<ModelGpu>,
+    model_posed: bool,
+    /// PMX モデルの見た目（明るさ・縁の光・影）
+    pub model_look: ModelLook,
 
     targets: HdrTargets,
     depth_view: wgpu::TextureView,
@@ -220,7 +228,7 @@ impl StageRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
+                format: STAGE_DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: Default::default(),
@@ -256,7 +264,7 @@ impl StageRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
+                format: STAGE_DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
@@ -292,7 +300,7 @@ impl StageRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
+                format: STAGE_DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
@@ -562,7 +570,7 @@ impl StageRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
+                format: STAGE_DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: Default::default(),
@@ -640,10 +648,31 @@ impl StageRenderer {
             silhouette_count: sil.len() as u32,
             lyric_facades,
             lyric_wall,
+            model: None,
+            model_posed: false,
+            model_look: ModelLook::default(),
             targets,
             depth_view,
             width: w,
             height: h,
+        }
+    }
+
+    /// PMX モデルを設定する（`None` で外す）。モデルがある間はシルエットの代わりにモデルを描く。
+    pub fn set_model(&mut self, model: Option<ModelGpu>) {
+        self.model = model;
+        self.model_posed = false;
+    }
+
+    pub fn has_model(&self) -> bool {
+        self.model.is_some()
+    }
+
+    /// 次に描くフレームのモデルの姿勢を送る。`render_frame` の前に毎フレーム呼ぶ。
+    pub fn set_model_pose(&mut self, queue: &wgpu::Queue, pose: &ModelPose<'_>) {
+        if let Some(m) = &self.model {
+            m.upload_pose(queue, pose);
+            self.model_posed = true;
         }
     }
 
@@ -749,7 +778,22 @@ impl StageRenderer {
         };
         queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_uniform));
 
-        if options.silhouette_enabled {
+        let draw_model = match &self.model {
+            Some(m) if self.model_posed => {
+                m.upload_frame(
+                    queue,
+                    camera,
+                    self.model_look,
+                    accent,
+                    cue.intensity,
+                    (self.width, self.height),
+                );
+                true
+            }
+            _ => false,
+        };
+        let draw_silhouette = options.silhouette_enabled && !draw_model;
+        if draw_silhouette {
             let sil_u = SilhouetteUniform {
                 view_proj: camera.view_proj.to_cols_array_2d(),
                 camera_pos: camera.state.camera_position.extend(1.0).to_array(),
@@ -877,8 +921,8 @@ impl StageRenderer {
             &self.post_bg,
         );
 
-        // ── Pass 4: 深度テスト付きオーバーレイ（シルエット + ビル側面歌詞パネル）──
-        if options.silhouette_enabled || draw_lyric {
+        // ── Pass 4: 深度テスト付きオーバーレイ（PMX モデル or シルエット + ビル側面歌詞パネル）──
+        if draw_model || draw_silhouette || draw_lyric {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stage_overlay_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -896,14 +940,21 @@ impl StageRenderer {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Discard,
                     }),
-                    stencil_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
 
-            if options.silhouette_enabled {
+            if let Some(m) = self.model.as_ref().filter(|_| draw_model) {
+                m.draw_overlay(&mut pass);
+            }
+
+            if draw_silhouette {
                 pass.set_pipeline(&self.silhouette_pipeline);
                 pass.set_bind_group(0, &self.silhouette_bg, &[]);
                 pass.set_vertex_buffer(0, self.silhouette_vb.slice(..));
@@ -1084,7 +1135,7 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: DEPTH_FORMAT,
+        format: STAGE_DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });

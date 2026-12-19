@@ -8,22 +8,16 @@
 //! - `render ...`            : PNG 連番出力（P0 検証シーン・P1 SCAN CITY 両対応）
 //! - `inspect ...`           : カメラ状態・Projection Matrix・基準点スクリーン座標の数値ダンプ
 //! - `generate-fixtures ...` : 検証用テストカメラ VMD (Test A〜E) 生成
+//! - `inspect-pmx ...`       : PMX モデルの中身（頂点・ボーン・IK・物理）を表示
+//! - `generate-stage-demo ...`: 合成素材一式（棒人形 PMX・ダンス VMD・合成曲・LRC）を生成
 //!
-//! モデル込みステージ（PMX 描画、PR #3）:
-//! - `stage <project.toml>`                 : プレビュー（音声付き）
-//! - `export <project.toml> [...]`          : MP4 書き出し（歌詞オン/オフ/両方、背景のみ、PNG 連番）
-//! - `gen-camera <project.toml> --out <vmd>`: 曲解析からカメラを自動生成して VMD で書き出す
-//! - `new-project <path>`                   : プロジェクトの雛形を作る
-//! - `inspect-pmx <file>`                   : PMX の中身を表示
-//! - `generate-stage-demo --out <dir>`      : 合成素材のデモ一式（棒人形・ダンス・合成曲・LRC）
+//! `view` / `render` / `export-mp4` は `--pmx <model.pmx> --motion <dance.vmd>` で
+//! PMX モデルを SCAN CITY の中央に立たせる（無指定ならシルエット or 背景のみ）。
 
-mod audio;
 mod diagnostics;
-mod export;
 mod fixtures;
 mod gui;
-mod stage;
-mod stage_gui;
+mod model_track;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -34,7 +28,7 @@ use camera_engine::{
     generate_auto_camera, verify_vmd_roundtrip,
 };
 use renderer::{
-    LyricsExportMode, Mp4Backend, Mp4ExportConfig, OffscreenPngRenderer, Pcm16Audio, SceneMode,
+    LyricsExportMode, Mp4Backend, Mp4ExportConfig, OFFSCREEN_COLOR_FORMAT, OffscreenPngRenderer, Pcm16Audio, SceneMode,
     StageRenderOptions, StageTheme, dual_lyrics_mp4_paths, frame_png_path, open_mp4_sink,
 };
 use stage_score::{StageScore, decode_audio_file, load_lrc_file, load_or_analyze_score};
@@ -46,6 +40,7 @@ use vmd_core::{
 
 use crate::diagnostics::{format_camera_report, log_vmd_summary};
 use crate::gui::ViewerLaunchConfig;
+use crate::model_track::{ModelArgs, ModelTrack};
 
 const DEFAULT_CACHE_DIR: &str = ".lucid-stage-cache";
 
@@ -76,10 +71,6 @@ fn main() -> ExitCode {
         "render" => cmd_render(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "generate-fixtures" => cmd_generate_fixtures(&args[1..]),
-        "stage" => cmd_stage(&args[1..]),
-        "export" => cmd_export(&args[1..]),
-        "gen-camera" => cmd_gen_camera(&args[1..]),
-        "new-project" => cmd_new_project(&args[1..]),
         "inspect-pmx" => cmd_inspect_pmx(&args[1..]),
         "generate-stage-demo" => cmd_stage_demo(&args[1..]),
         "-h" | "--help" | "help" => {
@@ -88,9 +79,7 @@ fn main() -> ExitCode {
         }
         other => {
             let p = PathBuf::from(other);
-            if p.extension().is_some_and(|e| e == "toml") && p.exists() {
-                cmd_stage(&args[..1])
-            } else if p.exists() {
+            if p.exists() {
                 gui::run_viewer(ViewerLaunchConfig {
                     vmd: Some(p),
                     ..Default::default()
@@ -135,15 +124,11 @@ Usage:
                      [--width 1920] [--height 1080] [--fps 30]
   lucid-stage inspect --vmd <path> [--frame N] [--width 1920] [--height 1080]
   lucid-stage generate-fixtures --out <dir>
-
-Model stage (PMX, project.toml):
-  lucid-stage stage <project.toml> [--start SEC]
-  lucid-stage export <project.toml> [--out file.mp4] [--lyrics on|off|both] [--start SEC] [--end SEC]
-                     [--width 1920 --height 1080 --fps 30] [--no-model] [--encoder auto|mf|ffmpeg] [--png-dir DIR]
-  lucid-stage gen-camera <project.toml> --out camera.vmd
-  lucid-stage new-project <project.toml>
   lucid-stage inspect-pmx <model.pmx>
-  lucid-stage generate-stage-demo --out <dir>
+  lucid-stage generate-stage-demo [--out stage-demo]
+
+PMX model (view / render / export-mp4):
+  --pmx <model.pmx> --motion <dance.vmd> [--motion <face.vmd> ...] [--no-physics]
 "
     );
 }
@@ -152,6 +137,10 @@ fn cmd_view(args: &[String]) -> Result<(), String> {
     let mut cfg = ViewerLaunchConfig::default();
     let mut i = 0;
     while i < args.len() {
+        if cfg.model.parse_flag(args, &mut i)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--frame" => {
                 i += 1;
@@ -346,9 +335,14 @@ fn cmd_export_mp4(args: &[String]) -> Result<(), String> {
     let mut start: Option<u32> = None;
     let mut end: Option<u32> = None;
     let mut backend = Mp4Backend::Auto;
+    let mut model_args = ModelArgs::default();
 
     let mut i = 0;
     while i < args.len() {
+        if model_args.parse_flag(args, &mut i)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--vmd" => {
                 i += 1;
@@ -432,6 +426,7 @@ fn cmd_export_mp4(args: &[String]) -> Result<(), String> {
     }
 
     let out_path = out.ok_or_else(|| "missing required --out <path.mp4>".to_string())?;
+    let mut model = ModelTrack::load(&model_args)?;
     let engine = CameraEngine::default();
     let (score, motion) = load_score_and_motion(
         vmd.as_deref(),
@@ -476,6 +471,7 @@ fn cmd_export_mp4(args: &[String]) -> Result<(), String> {
 
     let mut offscreen = pollster::block_on(OffscreenPngRenderer::new_headless(width, height))
         .map_err(|e| e.to_string())?;
+    attach_model(&model, &mut offscreen);
 
     let jobs: Vec<(PathBuf, bool)> = match lyrics_mode {
         LyricsExportMode::On => vec![(out_path, true)],
@@ -506,6 +502,7 @@ fn cmd_export_mp4(args: &[String]) -> Result<(), String> {
                 .evaluate_timeline(&motion, pos, width, height)
                 .ok_or_else(|| format!("no camera state at frame {f}"))?;
             let cue = score.evaluate_cue(pos.to_seconds());
+            update_model(&mut model, &mut offscreen, pos.to_seconds());
             let rgba = offscreen
                 .render_stage_rgba8(&cam, &cue, opts)
                 .map_err(|e| e.to_string())?;
@@ -541,9 +538,14 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     let mut width: u32 = 1920;
     let mut height: u32 = 1080;
     let mut fps: u32 = 30;
+    let mut model_args = ModelArgs::default();
 
     let mut i = 0;
     while i < args.len() {
+        if model_args.parse_flag(args, &mut i)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--vmd" => {
                 i += 1;
@@ -618,7 +620,9 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if !scene_explicit && (audio.is_some() || lrc.is_some() || auto_camera) {
+    if !scene_explicit
+        && (audio.is_some() || lrc.is_some() || auto_camera || model_args.pmx.is_some())
+    {
         render_options.scene_mode = SceneMode::ScanCity;
     }
 
@@ -639,8 +643,10 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
         return Err(format!("--end ({end_frame}) must be >= --start ({start_frame})"));
     }
 
+    let mut model = ModelTrack::load(&model_args)?;
     let mut renderer = pollster::block_on(OffscreenPngRenderer::new_headless(width, height))
         .map_err(|e| e.to_string())?;
+    attach_model(&model, &mut renderer);
 
     info!(
         start_frame,
@@ -660,6 +666,7 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
             .evaluate_timeline(&motion, pos, width, height)
             .ok_or_else(|| format!("no camera state available at frame {frame}"))?;
         let cue = score.evaluate_cue(pos.to_seconds());
+        update_model(&mut model, &mut renderer, pos.to_seconds());
         let path = frame_png_path(&out_dir, u64::from(frame));
         renderer
             .render_stage_to_png(&cam, &cue, render_options, &path)
@@ -740,174 +747,12 @@ fn cmd_generate_fixtures(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn load_project(args: &[String]) -> Result<stage_director::Project, String> {
-    let path = args
-        .first()
-        .filter(|a| !a.starts_with('-'))
-        .ok_or("project.toml を指定してください")?;
-    stage_director::Project::load(std::path::Path::new(path)).map_err(|e| format!("{e:#}"))
-}
-
 /// `--key value` を探す。
 fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.iter()
         .position(|a| a == key)
         .and_then(|i| args.get(i + 1))
         .map(String::as_str)
-}
-
-fn opt_f64(args: &[String], key: &str) -> Result<Option<f64>, String> {
-    opt(args, key)
-        .map(|v| {
-            v.parse::<f64>()
-                .map_err(|_| format!("{key} の値が不正です: {v}"))
-        })
-        .transpose()
-}
-
-fn cmd_stage(args: &[String]) -> Result<(), String> {
-    let project = load_project(args)?;
-    let start = opt_f64(args, "--start")?.unwrap_or(0.0);
-    let session = stage::StageSession::load(project)?;
-    stage_gui::run(session, start)
-}
-
-fn cmd_export(args: &[String]) -> Result<(), String> {
-    let mut project = load_project(args)?;
-    let e = &mut project.export;
-    if let Some(v) = opt(args, "--width") {
-        e.width = v.parse().map_err(|_| "--width")?;
-    }
-    if let Some(v) = opt(args, "--height") {
-        e.height = v.parse().map_err(|_| "--height")?;
-    }
-    if let Some(v) = opt(args, "--fps") {
-        e.fps = v.parse().map_err(|_| "--fps")?;
-    }
-    if let Some(v) = opt(args, "--encoder") {
-        e.encoder = v.to_string();
-    }
-    if let Some(v) = opt_f64(args, "--start")? {
-        e.start = v;
-    }
-    if let Some(v) = opt_f64(args, "--end")? {
-        e.end = Some(v);
-    }
-    if let Some(v) = opt(args, "--lyrics") {
-        project.lyrics.mode = match v {
-            "on" => stage_director::LyricsMode::On,
-            "off" => stage_director::LyricsMode::Off,
-            "both" => stage_director::LyricsMode::Both,
-            _ => return Err(format!("--lyrics は on / off / both: {v}")),
-        };
-    }
-    let out = opt(args, "--out")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| project.resolve(&project.export.out));
-    let png_dir = opt(args, "--png-dir").map(PathBuf::from);
-    let no_model = args.iter().any(|a| a == "--no-model");
-    let ex = project.export.clone();
-    let mode = project.lyrics.mode;
-
-    let mut session = stage::StageSession::load(project)?;
-    if no_model {
-        session.show_model = false;
-    }
-    let end = ex.end.unwrap_or(session.duration).min(session.duration);
-    if end <= ex.start {
-        return Err(format!(
-            "書き出す範囲が空です ({:.2}..{end:.2} 秒)",
-            ex.start
-        ));
-    }
-    let mut off = pollster::block_on(renderer::stage::StageOffscreen::new_headless(
-        ex.width,
-        ex.height,
-        &session.layout,
-    ))
-    .map_err(|e| e.to_string())?;
-    info!(adapter = %off.adapter_info.name, backend = ?off.adapter_info.backend, "書き出し GPU");
-    session.attach(&off.device.clone(), &off.queue.clone(), &mut off.renderer);
-
-    let variants: Vec<(bool, PathBuf)> = match mode {
-        stage_director::LyricsMode::On => vec![(true, out.clone())],
-        stage_director::LyricsMode::Off => vec![(false, out.clone())],
-        stage_director::LyricsMode::Both => {
-            let stem = out
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "stage".into());
-            let ext = out
-                .extension()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "mp4".into());
-            vec![
-                (true, out.with_file_name(format!("{stem}_lyrics.{ext}"))),
-                (false, out.with_file_name(format!("{stem}_nolyrics.{ext}"))),
-            ]
-        }
-    };
-    for (lyrics, path) in variants {
-        let png = png_dir.as_ref().map(|d| {
-            if mode == stage_director::LyricsMode::Both {
-                d.join(if lyrics { "lyrics" } else { "nolyrics" })
-            } else {
-                d.clone()
-            }
-        });
-        info!(out = %png.as_ref().unwrap_or(&path).display(), lyrics, start = ex.start, end, "書き出し開始");
-        let o = export::ExportOptions {
-            out: path,
-            start: ex.start,
-            end,
-            fps: ex.fps,
-            lyrics,
-            encoder: ex.encoder.clone(),
-            bitrate_mbps: ex.bitrate_mbps,
-            png_dir: png,
-        };
-        let mut last = std::time::Instant::now();
-        export::export(&mut session, &mut off, &o, |done, total| {
-            if last.elapsed().as_secs_f32() > 2.0 || done == total {
-                info!(
-                    "{done}/{total} フレーム ({:.0}%)",
-                    done as f64 * 100.0 / total as f64
-                );
-                last = std::time::Instant::now();
-            }
-        })?;
-    }
-    Ok(())
-}
-
-fn cmd_gen_camera(args: &[String]) -> Result<(), String> {
-    let mut project = load_project(args)?;
-    let out = PathBuf::from(opt(args, "--out").ok_or("--out camera.vmd を指定してください")?);
-    project.camera.auto = true;
-    let session = stage::StageSession::load(project)?;
-    let bytes = vmd_core::encode_vmd_camera_bytes(&session.camera.keyframes);
-    std::fs::write(&out, &bytes).map_err(|e| e.to_string())?;
-    // 書き出した VMD を読み戻して一致を確かめる
-    let back = vmd_core::parse_vmd_camera_file(&out, ParseOptions::default())
-        .map_err(|e| e.to_string())?;
-    if back.keyframes != session.camera.keyframes {
-        return Err("書き出した VMD を読み戻した結果が一致しません".into());
-    }
-    info!(keys = back.keyframes.len(), out = %out.display(), "自動カメラを書き出しました（読み戻し一致）");
-    Ok(())
-}
-
-fn cmd_new_project(args: &[String]) -> Result<(), String> {
-    let path = PathBuf::from(
-        args.first()
-            .ok_or("作るプロジェクトファイルのパスを指定してください")?,
-    );
-    if path.exists() {
-        return Err(format!("既にあります: {}", path.display()));
-    }
-    std::fs::write(&path, stage_director::Project::template()).map_err(|e| e.to_string())?;
-    info!("プロジェクトの雛形を作りました: {}", path.display());
-    Ok(())
 }
 
 fn cmd_inspect_pmx(args: &[String]) -> Result<(), String> {
@@ -954,11 +799,29 @@ fn cmd_stage_demo(args: &[String]) -> Result<(), String> {
     for p in fixtures::write_stage_demo(&dir).map_err(|e| e.to_string())? {
         info!("Generated: {}", p.display());
     }
+    let d = dir.display();
     info!(
-        "プレビュー: lucid-stage stage {}",
-        dir.join("demo.toml").display()
+        "プレビュー: lucid-stage view --audio {d}/test_song.wav --lrc {d}/test_song.lrc --auto-camera --pmx {d}/test_figure.pmx --motion {d}/test_dance.vmd"
+    );
+    info!(
+        "書き出し:   lucid-stage export-mp4 --out {d}/demo.mp4 --audio {d}/test_song.wav --lrc {d}/test_song.lrc --auto-camera --mux-audio --lyrics both --pmx {d}/test_figure.pmx --motion {d}/test_dance.vmd"
     );
     Ok(())
+}
+
+fn attach_model(model: &Option<ModelTrack>, offscreen: &mut OffscreenPngRenderer) {
+    if let Some(m) = model {
+        let (device, queue) = (offscreen.device().clone(), offscreen.queue().clone());
+        m.attach(&device, &queue, OFFSCREEN_COLOR_FORMAT, offscreen.stage_mut());
+    }
+}
+
+/// モデルの姿勢を `secs` 秒（VMD は 30fps 基準）へ進める。
+fn update_model(model: &mut Option<ModelTrack>, offscreen: &mut OffscreenPngRenderer, secs: f64) {
+    if let Some(m) = model {
+        let queue = offscreen.queue().clone();
+        m.update(&queue, offscreen.stage_mut(), secs * 30.0);
+    }
 }
 
 fn load_score_and_motion(

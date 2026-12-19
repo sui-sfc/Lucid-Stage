@@ -9,7 +9,7 @@ use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shap
 use stage_score::ActiveLyric;
 
 use crate::city_geometry::{LyricFacade, select_lyric_facade};
-use crate::scene::DEPTH_FORMAT;
+use crate::city_renderer::STAGE_DEPTH_FORMAT;
 
 const TEX_W: u32 = 1024;
 const TEX_H: u32 = 256;
@@ -160,7 +160,7 @@ impl LyricWallRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
+                format: STAGE_DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),

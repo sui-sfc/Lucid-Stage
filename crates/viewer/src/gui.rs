@@ -25,6 +25,7 @@ use winit::window::{Window, WindowId};
 
 use crate::diagnostics::{format_camera_report, log_vmd_summary};
 use crate::fixtures::test_a_fixed;
+use crate::model_track::{ModelArgs, ModelTrack};
 
 /// ビューワー起動時の初期設定。
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ pub struct ViewerLaunchConfig {
     pub initial_frame: u32,
     pub cache_dir: PathBuf,
     pub render_options: StageRenderOptions,
+    /// PMX モデル + ダンスモーション（任意）
+    pub model: ModelArgs,
 }
 
 impl Default for ViewerLaunchConfig {
@@ -48,6 +51,7 @@ impl Default for ViewerLaunchConfig {
             initial_frame: 0,
             cache_dir: PathBuf::from(".lucid-stage-cache"),
             render_options: StageRenderOptions::default(),
+            model: ModelArgs::default(),
         }
     }
 }
@@ -96,6 +100,8 @@ pub fn run_viewer(cfg: ViewerLaunchConfig) -> Result<(), String> {
         m
     };
 
+    let model = ModelTrack::load(&cfg.model)?;
+
     let event_loop = EventLoop::new().map_err(|e| format!("failed to create event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
 
@@ -108,6 +114,7 @@ pub fn run_viewer(cfg: ViewerLaunchConfig) -> Result<(), String> {
         cfg.audio,
         cfg.lrc,
     );
+    app.model = model;
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("event loop error: {e}"))
@@ -139,6 +146,7 @@ struct ViewerApp {
     play_anchor_frame: u32,
     modifiers: ModifiersState,
     last_error: Option<String>,
+    model: Option<ModelTrack>,
 }
 
 impl ViewerApp {
@@ -166,6 +174,7 @@ impl ViewerApp {
             play_anchor_frame: initial_frame,
             modifiers: ModifiersState::empty(),
             last_error: None,
+            model: None,
         }
     }
 
@@ -227,7 +236,8 @@ impl ViewerApp {
     fn max_timeline_frame(&self) -> u32 {
         let vmd_last = self.motion.last_frame().unwrap_or(0);
         let score_last = (self.score.duration * 30.0).round() as u32;
-        vmd_last.max(score_last)
+        let model_last = self.model.as_ref().map_or(0, ModelTrack::last_frame);
+        vmd_last.max(score_last).max(model_last)
     }
 
     fn update_window_title(&self) {
@@ -253,7 +263,7 @@ impl ViewerApp {
         gpu.window.set_title(&title);
     }
 
-    fn capture_current_frame_png(&self) {
+    fn capture_current_frame_png(&mut self) {
         let Some(gpu) = &self.gpu else { return };
         let width = 1920;
         let height = 1080;
@@ -273,6 +283,15 @@ impl ViewerApp {
             width,
             height,
         );
+        if let Some(m) = &mut self.model {
+            m.attach(
+                &gpu.device,
+                &gpu.queue,
+                renderer::OFFSCREEN_COLOR_FORMAT,
+                offscreen.stage_mut(),
+            );
+            m.update(&gpu.queue, offscreen.stage_mut(), f64::from(self.current_frame));
+        }
         match offscreen.render_stage_to_png(&cam, &cue, self.render_options, &out_path) {
             Ok(()) => info!("Saved PNG: {}", out_path.display()),
             Err(e) => error!("PNG save failed: {e}"),
@@ -347,6 +366,9 @@ impl ViewerApp {
 
         let t = f64::from(self.current_frame) / 30.0;
         let cue = self.score.evaluate_cue(t);
+        if let Some(m) = &mut self.model {
+            m.update(&gpu.queue, &mut gpu.stage, f64::from(self.current_frame));
+        }
 
         let mut encoder = gpu
             .device
@@ -428,7 +450,10 @@ impl ApplicationHandler for ViewerApp {
         };
         surface.configure(&device, &config);
 
-        let stage = StageRenderer::new(&device, format, config.width, config.height);
+        let mut stage = StageRenderer::new(&device, format, config.width, config.height);
+        if let Some(m) = &self.model {
+            m.attach(&device, &queue, format, &mut stage);
+        }
 
         self.gpu = Some(GpuState {
             surface,
