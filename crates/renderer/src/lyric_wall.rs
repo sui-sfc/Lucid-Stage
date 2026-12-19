@@ -4,11 +4,25 @@
 //! （以前はビル側面に貼っていた。読みやすさのため字幕に変更）
 
 use bytemuck::{Pod, Zeroable};
+use cosmic_text::{
+    Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
+};
 use glam::Vec3;
-use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
-use stage_score::ActiveLyric;
 
 use crate::city_renderer::STAGE_DEPTH_FORMAT;
+
+/// 字幕に出す歌詞 1 行。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveLyric {
+    pub line_index: usize,
+    pub text: String,
+    /// 行のフェードイン/アウト込みの不透明度 (`0.0..=1.0`)
+    pub alpha: f32,
+    /// 確からしさ (`0.0..=1.0`)。低い行は小さく・弱く表示する
+    pub confidence: f32,
+    /// 行内の進行度 (`0.0..=1.0`)
+    pub progress: f32,
+}
 
 const TEX_W: u32 = 1024;
 const TEX_H: u32 = 256;
@@ -312,9 +326,7 @@ impl LyricWallRenderer {
             Some((TEX_H - 16) as f32),
         );
 
-        let attrs = Attrs::new()
-            .family(Family::SansSerif)
-            .weight(Weight::BOLD);
+        let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
         buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
         for line in &mut buffer.lines {
             line.set_align(Some(Align::Center));

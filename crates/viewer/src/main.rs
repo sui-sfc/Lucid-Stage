@@ -12,8 +12,9 @@
 //! - `generate-stage-demo ...`: 合成素材一式（棒人形 PMX・ダンス VMD・合成曲・LRC）を生成
 //!
 //! `view` / `render` / `export-mp4` は `--pmx <model.pmx> --motion <dance.vmd>` で
-//! PMX モデルを SCAN CITY の中央に立たせる（無指定ならシルエット or 背景のみ）。
+//! PMX モデルを Lucid の街を背にした高台に立たせる（無指定ならシルエット or 背景のみ）。
 
+mod analysis;
 mod audio;
 mod diagnostics;
 mod fixtures;
@@ -29,10 +30,10 @@ use camera_engine::{
     generate_auto_camera, verify_vmd_roundtrip,
 };
 use renderer::{
-    LyricsExportMode, Mp4Backend, Mp4ExportConfig, OFFSCREEN_COLOR_FORMAT, OffscreenPngRenderer, Pcm16Audio, SceneMode,
-    StageRenderOptions, StageTheme, dual_lyrics_mp4_paths, frame_png_path, open_mp4_sink,
+    CityShow, LyricsExportMode, Mp4Backend, Mp4ExportConfig, OFFSCREEN_COLOR_FORMAT,
+    OffscreenPngRenderer, SceneMode, StageRenderOptions, camera_score, dual_lyrics_mp4_paths,
+    frame_png_path, open_mp4_sink, stage_frame,
 };
-use stage_score::{StageScore, decode_audio_file, load_lrc_file, load_or_analyze_score};
 use tracing::{error, info};
 use vmd_core::{
     ParseOptions, VmdCameraMotion, encode_vmd_camera_bytes, parse_vmd_camera_bytes,
@@ -108,19 +109,19 @@ Lucid Stage (P1: SCAN CITY 3D Stage Background Generator & Camera VMD Tool)
 
 Usage:
   lucid-stage [view] [vmd_path] [--audio <path>] [--lrc <path>] [--auto-camera] [--frame N]
-                     [--scene city|debug] [--theme mirai|cyan|violet|amber]
-                     [--max-luma 0.58] [--lyrics on|off] [--silhouette]
+                     [--scene city|debug]
+                     [--max-luma 0.85] [--lyrics on|off] [--silhouette]
   lucid-stage analyze --audio <path> [--lrc <path>] [--cache-dir .lucid-stage-cache]
   lucid-stage auto-camera --audio <path> --out <camera.vmd> [--lrc <path>]
                           [--adjust idx:dx,dy,dz:dd:fov ...]
   lucid-stage export-mp4 --out <path.mp4> (--vmd <path> | --auto-camera)
                          [--audio <path>] [--lrc <path>] [--lyrics on|off|both]
-                         [--silhouette] [--scene city|debug] [--theme mirai|cyan|violet|amber]
-                         [--max-luma 0.58] [--width 1920] [--height 1080] [--fps 30]
+                         [--silhouette] [--scene city|debug]
+                         [--max-luma 0.85] [--width 1920] [--height 1080] [--fps 30]
                          [--mux-audio] [--encoder auto|ffmpeg] [--start N] [--end M]
   lucid-stage render --out <dir> (--vmd <path> | --auto-camera)
                      [--audio <path>] [--lrc <path>] [--scene city|debug]
-                     [--theme mirai|cyan|violet|amber] [--max-luma 0.58]
+                     [--max-luma 0.85]
                      [--lyrics on|off] [--silhouette] [--start N] [--end M]
                      [--width 1920] [--height 1080] [--fps 30]
   lucid-stage inspect --vmd <path> [--frame N] [--width 1920] [--height 1080]
@@ -171,12 +172,6 @@ fn cmd_view(args: &[String]) -> Result<(), String> {
                 let s = require_arg(args.get(i), "--scene")?;
                 cfg.render_options.scene_mode =
                     SceneMode::parse(s).ok_or_else(|| format!("unknown --scene: {s}"))?;
-            }
-            "--theme" => {
-                i += 1;
-                let s = require_arg(args.get(i), "--theme")?;
-                cfg.render_options.theme =
-                    StageTheme::parse(s).ok_or_else(|| format!("unknown --theme: {s}"))?;
             }
             "--max-luma" => {
                 i += 1;
@@ -230,25 +225,29 @@ fn cmd_analyze(args: &[String]) -> Result<(), String> {
     }
 
     let audio_path = audio.ok_or_else(|| "missing required --audio <path>".to_string())?;
-    let (score, cache_hit) =
-        load_or_analyze_score(&audio_path, lrc.as_deref(), &cache_dir).map_err(|e| e.to_string())?;
-
-    println!("=== StageScore Summary ===");
-    println!("Title      : {}", score.title);
-    println!("Cache hit  : {}", cache_hit);
-    println!("Duration   : {:.2}s ({} frames @ 30fps)", score.duration, (score.duration * 30.0).round() as u32);
-    println!("BPM        : {:.1} ({} beats)", score.bpm, score.beats.len());
-    println!("Lyrics     : {} lines", score.lyrics.len());
-    println!("Sections   : {}", score.sections.len());
-    for (idx, s) in score.sections.iter().enumerate() {
+    let (_, score, cache_hit) = analysis::analyze_cached(&audio_path, lrc.as_deref(), &cache_dir)?;
+    let m = &score.music;
+    println!("=== Visual Score (lucid-core) ===");
+    println!(
+        "Title      : {}",
+        score.meta.title.as_deref().unwrap_or("-")
+    );
+    println!("Cache hit  : {cache_hit}");
+    println!(
+        "Duration   : {:.2}s ({} frames @ 30fps)",
+        m.duration,
+        (m.duration * 30.0).round() as u32
+    );
+    println!("BPM        : {:.1} ({} beats)", m.bpm, m.beats.len());
+    println!(
+        "Lyrics     : {} lines",
+        score.lyrics.as_ref().map_or(0, |l| l.lines.len())
+    );
+    println!("Sections   : {}", m.sections.len());
+    for (idx, s) in m.sections.iter().enumerate() {
         println!(
-            "  [{idx:02}] {:6.1}s - {:6.1}s | {:<7} | energy={:.2} | budget_cap={:.2}{}",
-            s.start,
-            s.end,
-            s.kind.label_str(),
-            s.energy,
-            s.budget_cap,
-            if s.is_final_chorus { "  <-- FINAL CHORUS (MAX)" } else { "" }
+            "  [{idx:02}] {:6.1}s - {:6.1}s | {:<3} {:<7?} | energy={:.2}",
+            s.start, s.end, s.label, s.kind, s.energy
         );
     }
     Ok(())
@@ -293,10 +292,10 @@ fn cmd_auto_camera(args: &[String]) -> Result<(), String> {
     let audio_path = audio.ok_or_else(|| "missing required --audio <path>".to_string())?;
     let out_path = out.ok_or_else(|| "missing required --out <camera.vmd>".to_string())?;
 
-    let (score, _) =
-        load_or_analyze_score(&audio_path, lrc.as_deref(), &cache_dir).map_err(|e| e.to_string())?;
+    let (_, score, _) = analysis::analyze_cached(&audio_path, lrc.as_deref(), &cache_dir)?;
     let engine = CameraEngine::default();
-    let mut keyframes = generate_auto_camera(&score, AutoCameraConfig::default(), &engine);
+    let mut keyframes =
+        generate_auto_camera(&camera_score(&score), AutoCameraConfig::default(), &engine);
 
     if !adjustments.is_empty() {
         apply_manual_adjustments(&mut keyframes, &adjustments);
@@ -380,12 +379,6 @@ fn cmd_export_mp4(args: &[String]) -> Result<(), String> {
                 render_options.scene_mode =
                     SceneMode::parse(s).ok_or_else(|| format!("unknown --scene: {s}"))?;
             }
-            "--theme" => {
-                i += 1;
-                let s = require_arg(args.get(i), "--theme")?;
-                render_options.theme =
-                    StageTheme::parse(s).ok_or_else(|| format!("unknown --theme: {s}"))?;
-            }
             "--max-luma" => {
                 i += 1;
                 render_options.max_luma = parse_f32(args.get(i), "--max-luma")?;
@@ -429,7 +422,7 @@ fn cmd_export_mp4(args: &[String]) -> Result<(), String> {
     let out_path = out.ok_or_else(|| "missing required --out <path.mp4>".to_string())?;
     let mut model = ModelTrack::load(&model_args)?;
     let engine = CameraEngine::default();
-    let (score, motion) = load_score_and_motion(
+    let (mut show, decoded, motion) = load_score_and_motion(
         vmd.as_deref(),
         audio.as_deref(),
         lrc.as_deref(),
@@ -438,33 +431,29 @@ fn cmd_export_mp4(args: &[String]) -> Result<(), String> {
         &engine,
     )?;
 
-    let total_frames = compute_end_frame(&score, &motion, fps);
+    let total_frames = compute_end_frame(show.as_ref(), &motion, fps);
     let start_frame = start.unwrap_or(0);
     let end_frame = end.unwrap_or(total_frames);
     if end_frame < start_frame {
-        return Err(format!("--end ({end_frame}) must be >= --start ({start_frame})"));
+        return Err(format!(
+            "--end ({end_frame}) must be >= --start ({start_frame})"
+        ));
     }
 
-    let pcm_audio = if mux_audio {
-        if let Some(ap) = &audio {
-            let decoded = decode_audio_file(ap).map_err(|e| e.to_string())?;
-            Some(Pcm16Audio {
-                sample_rate: decoded.sample_rate,
-                channels: decoded.channels,
-                samples: decoded.to_pcm16(),
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let pcm_audio = decoded
+        .as_ref()
+        .filter(|_| mux_audio)
+        .map(analysis::to_pcm16);
 
     let mp4_cfg = Mp4ExportConfig {
         width,
         height,
         fps,
-        bitrate: if width >= 3840 { 42_000_000 } else { 16_000_000 },
+        bitrate: if width >= 3840 {
+            42_000_000
+        } else {
+            16_000_000
+        },
         backend,
         audio_path: if mux_audio { audio } else { None },
         pcm_audio,
@@ -502,10 +491,11 @@ fn cmd_export_mp4(args: &[String]) -> Result<(), String> {
             let cam = engine
                 .evaluate_timeline(&motion, pos, width, height)
                 .ok_or_else(|| format!("no camera state at frame {f}"))?;
-            let cue = score.evaluate_cue(pos.to_seconds());
-            update_model(&mut model, &mut offscreen, pos.to_seconds());
+            let t = pos.to_seconds();
+            let sf = show.as_mut().map(|s| s.frame(t, &cam, width, height));
+            update_model(&mut model, &mut offscreen, t);
             let rgba = offscreen
-                .render_stage_rgba8(&cam, &cue, opts)
+                .render_stage_rgba8(&cam, &stage_frame(show.as_ref(), sf.as_ref(), t), opts)
                 .map_err(|e| e.to_string())?;
             sink.write_rgba_frame(&rgba).map_err(|e| e.to_string())?;
         }
@@ -576,12 +566,6 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
                     SceneMode::parse(s).ok_or_else(|| format!("unknown --scene: {s}"))?;
                 scene_explicit = true;
             }
-            "--theme" => {
-                i += 1;
-                let s = require_arg(args.get(i), "--theme")?;
-                render_options.theme =
-                    StageTheme::parse(s).ok_or_else(|| format!("unknown --theme: {s}"))?;
-            }
             "--max-luma" => {
                 i += 1;
                 render_options.max_luma = parse_f32(args.get(i), "--max-luma")?;
@@ -629,7 +613,7 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
 
     let out_dir = out_dir.ok_or_else(|| "missing required --out <dir>".to_string())?;
     let engine = CameraEngine::default();
-    let (score, motion) = load_score_and_motion(
+    let (mut show, _, motion) = load_score_and_motion(
         vmd.as_deref(),
         audio.as_deref(),
         lrc.as_deref(),
@@ -639,9 +623,11 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     )?;
 
     let start_frame = start.unwrap_or_else(|| motion.first_frame().unwrap_or(0));
-    let end_frame = end.unwrap_or_else(|| compute_end_frame(&score, &motion, fps));
+    let end_frame = end.unwrap_or_else(|| compute_end_frame(show.as_ref(), &motion, fps));
     if end_frame < start_frame {
-        return Err(format!("--end ({end_frame}) must be >= --start ({start_frame})"));
+        return Err(format!(
+            "--end ({end_frame}) must be >= --start ({start_frame})"
+        ));
     }
 
     let mut model = ModelTrack::load(&model_args)?;
@@ -666,11 +652,17 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
         let cam = engine
             .evaluate_timeline(&motion, pos, width, height)
             .ok_or_else(|| format!("no camera state available at frame {frame}"))?;
-        let cue = score.evaluate_cue(pos.to_seconds());
-        update_model(&mut model, &mut renderer, pos.to_seconds());
+        let t = pos.to_seconds();
+        let sf = show.as_mut().map(|s| s.frame(t, &cam, width, height));
+        update_model(&mut model, &mut renderer, t);
         let path = frame_png_path(&out_dir, u64::from(frame));
         renderer
-            .render_stage_to_png(&cam, &cue, render_options, &path)
+            .render_stage_to_png(
+                &cam,
+                &stage_frame(show.as_ref(), sf.as_ref(), t),
+                render_options,
+                &path,
+            )
             .map_err(|e| e.to_string())?;
     }
 
@@ -813,7 +805,12 @@ fn cmd_stage_demo(args: &[String]) -> Result<(), String> {
 fn attach_model(model: &Option<ModelTrack>, offscreen: &mut OffscreenPngRenderer) {
     if let Some(m) = model {
         let (device, queue) = (offscreen.device().clone(), offscreen.queue().clone());
-        m.attach(&device, &queue, OFFSCREEN_COLOR_FORMAT, offscreen.stage_mut());
+        m.attach(
+            &device,
+            &queue,
+            OFFSCREEN_COLOR_FORMAT,
+            offscreen.stage_mut(),
+        );
     }
 }
 
@@ -825,6 +822,12 @@ fn update_model(model: &mut Option<ModelTrack>, offscreen: &mut OffscreenPngRend
     }
 }
 
+type Loaded = (
+    Option<CityShow>,
+    Option<lucid_core::decode::DecodedAudio>,
+    VmdCameraMotion,
+);
+
 fn load_score_and_motion(
     vmd: Option<&Path>,
     audio: Option<&Path>,
@@ -832,17 +835,25 @@ fn load_score_and_motion(
     auto_camera: bool,
     cache_dir: &Path,
     engine: &CameraEngine,
-) -> Result<(StageScore, VmdCameraMotion), String> {
-    let score = if let Some(audio_path) = audio {
-        let (sc, _) =
-            load_or_analyze_score(audio_path, lrc, cache_dir).map_err(|e| e.to_string())?;
-        sc
-    } else {
-        let mut sc = StageScore::default_ambient(60.0);
-        if let Some(lrc_path) = lrc {
-            sc.lyrics = load_lrc_file(lrc_path, sc.duration).map_err(|e| e.to_string())?;
+) -> Result<Loaded, String> {
+    let (show, decoded) = match audio {
+        Some(audio_path) => {
+            let (decoded, score, _) = analysis::analyze_cached(audio_path, lrc, cache_dir)?;
+            (
+                Some(CityShow::new(score).with_audio(
+                    decoded.samples.clone(),
+                    decoded.channels,
+                    decoded.sample_rate,
+                )),
+                Some(decoded),
+            )
         }
-        sc
+        None => {
+            if lrc.is_some() {
+                info!("--lrc は --audio と一緒に指定したときだけ使います");
+            }
+            (None, None)
+        }
     };
 
     let motion = if let Some(vmd_path) = vmd {
@@ -851,27 +862,30 @@ fn load_score_and_motion(
         log_vmd_summary(&m);
         m
     } else if auto_camera {
-        let kfs = generate_auto_camera(&score, AutoCameraConfig::default(), engine);
+        let cs = show
+            .as_ref()
+            .map(CityShow::camera_score)
+            .unwrap_or_else(|| camera_engine::CameraScore {
+                duration: 60.0,
+                ..Default::default()
+            });
+        let kfs = generate_auto_camera(&cs, AutoCameraConfig::default(), engine);
         let bytes = encode_vmd_camera_bytes(&kfs);
-        let mut m = parse_vmd_camera_bytes(&bytes, ParseOptions::default())
-            .map_err(|e| e.to_string())?;
-        m.source_name = Some(format!("auto-camera ({})", score.title));
+        let mut m =
+            parse_vmd_camera_bytes(&bytes, ParseOptions::default()).map_err(|e| e.to_string())?;
+        m.source_name = Some("auto-camera".to_string());
         log_vmd_summary(&m);
         m
     } else {
         return Err("specify either --vmd <path> or --auto-camera".to_string());
     };
 
-    Ok((score, motion))
+    Ok((show, decoded, motion))
 }
 
-fn compute_end_frame(score: &StageScore, motion: &VmdCameraMotion, fps: u32) -> u32 {
+fn compute_end_frame(show: Option<&CityShow>, motion: &VmdCameraMotion, fps: u32) -> u32 {
     let vmd_secs = f64::from(motion.last_frame().unwrap_or(0)) / 30.0;
-    let secs = vmd_secs.max(if score.title == "Ambient Stage" {
-        0.0
-    } else {
-        score.duration
-    });
+    let secs = vmd_secs.max(show.map_or(0.0, CityShow::duration));
     (secs * f64::from(fps)).round() as u32
 }
 
@@ -895,7 +909,9 @@ fn parse_adjustment_spec(spec: &str) -> Result<KeyframeAdjustment, String> {
             .collect::<Result<_, _>>()
             .map_err(|_| format!("invalid dx,dy,dz in --adjust '{spec}'"))?;
         if xyz.len() != 3 {
-            return Err(format!("expected 3 floats for dx,dy,dz in --adjust '{spec}'"));
+            return Err(format!(
+                "expected 3 floats for dx,dy,dz in --adjust '{spec}'"
+            ));
         }
         Some([xyz[0], xyz[1], xyz[2]])
     };

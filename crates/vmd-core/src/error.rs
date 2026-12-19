@@ -51,7 +51,9 @@ pub enum VmdError {
     #[error("VMD file contains no camera keyframes")]
     NoCameraData,
 
-    #[error("invalid floating-point value in camera keyframe #{keyframe_index} (frame {frame_number}), field '{field}': {value}")]
+    #[error(
+        "invalid floating-point value in camera keyframe #{keyframe_index} (frame {frame_number}), field '{field}': {value}"
+    )]
     InvalidFloat {
         keyframe_index: usize,
         frame_number: u32,
@@ -59,14 +61,18 @@ pub enum VmdError {
         value: f32,
     },
 
-    #[error("invalid view angle in camera keyframe #{keyframe_index} (frame {frame_number}): {value} deg (expected 1..=179)")]
+    #[error(
+        "invalid view angle in camera keyframe #{keyframe_index} (frame {frame_number}): {value} deg (expected 1..=179)"
+    )]
     InvalidViewAngle {
         keyframe_index: usize,
         frame_number: u32,
         value: u32,
     },
 
-    #[error("invalid interpolation value in camera keyframe #{keyframe_index} (frame {frame_number}), channel {channel}, byte index {byte_index}: {value} (expected 0..=127)")]
+    #[error(
+        "invalid interpolation value in camera keyframe #{keyframe_index} (frame {frame_number}), channel {channel}, byte index {byte_index}: {value} (expected 0..=127)"
+    )]
     InvalidInterpolation {
         keyframe_index: usize,
         frame_number: u32,

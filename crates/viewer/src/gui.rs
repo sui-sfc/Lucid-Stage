@@ -1,6 +1,6 @@
 //! Lucid Stage 3D プレビュービューワー（winit + wgpu）。
 //!
-//! オフライン PNG / MP4 レンダラーと同一の `CameraEngine`・`StageScore`・`StageRenderer` を使用する。
+//! オフライン PNG / MP4 レンダラーと同一の `CameraEngine`・`CityShow`（Lucid の街と曲解析）・`StageRenderer` を使用する。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use camera_engine::{AutoCameraConfig, CameraEngine, TimelinePosition, generate_auto_camera};
 use renderer::{
-    OffscreenPngRenderer, SceneMode, StageRenderOptions, StageRenderer, frame_png_path,
+    CityShow, OffscreenPngRenderer, SceneMode, StageRenderOptions, StageRenderer, frame_png_path,
+    stage_frame,
 };
-use stage_score::{StageScore, decode_audio_file, load_lrc_file, load_or_analyze_score};
 use tracing::{error, info};
 use vmd_core::{
     ParseOptions, VmdCameraMotion, encode_vmd_camera_bytes, parse_vmd_camera_bytes,
@@ -23,6 +23,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::analysis;
 use crate::audio::AudioOut;
 use crate::diagnostics::{format_camera_report, log_vmd_summary};
 use crate::fixtures::test_a_fixed;
@@ -60,23 +61,26 @@ impl Default for ViewerLaunchConfig {
 pub fn run_viewer(cfg: ViewerLaunchConfig) -> Result<(), String> {
     let engine = CameraEngine::default();
 
-    let score = if let Some(audio_path) = &cfg.audio {
-        let (sc, hit) = load_or_analyze_score(audio_path, cfg.lrc.as_deref(), &cfg.cache_dir)
-            .map_err(|e| e.to_string())?;
-        info!(
-            cache_hit = hit,
-            bpm = sc.bpm,
-            sections = sc.sections.len(),
-            lyrics = sc.lyrics.len(),
-            "Loaded stage score for viewer"
-        );
-        sc
-    } else {
-        let mut sc = StageScore::default_ambient(60.0);
-        if let Some(lrc_path) = &cfg.lrc {
-            sc.lyrics = load_lrc_file(lrc_path, sc.duration).map_err(|e| e.to_string())?;
+    let (show, decoded) = match &cfg.audio {
+        Some(audio_path) => {
+            let (decoded, score, hit) =
+                analysis::analyze_cached(audio_path, cfg.lrc.as_deref(), &cfg.cache_dir)?;
+            info!(
+                cache_hit = hit,
+                bpm = score.music.bpm,
+                sections = score.music.sections.len(),
+                "Loaded visual score for viewer"
+            );
+            (
+                Some(CityShow::new(score).with_audio(
+                    decoded.samples.clone(),
+                    decoded.channels,
+                    decoded.sample_rate,
+                )),
+                Some(decoded),
+            )
         }
-        sc
+        None => (None, None),
     };
 
     let motion = if let Some(path) = &cfg.vmd {
@@ -84,11 +88,18 @@ pub fn run_viewer(cfg: ViewerLaunchConfig) -> Result<(), String> {
         log_vmd_summary(&m);
         m
     } else if cfg.auto_camera {
-        let kfs = generate_auto_camera(&score, AutoCameraConfig::default(), &engine);
+        let cs = show
+            .as_ref()
+            .map(CityShow::camera_score)
+            .unwrap_or_else(|| camera_engine::CameraScore {
+                duration: 60.0,
+                ..Default::default()
+            });
+        let kfs = generate_auto_camera(&cs, AutoCameraConfig::default(), &engine);
         let bytes = encode_vmd_camera_bytes(&kfs);
         let mut m =
             parse_vmd_camera_bytes(&bytes, ParseOptions::default()).map_err(|e| e.to_string())?;
-        m.source_name = Some(format!("auto-camera ({})", score.title));
+        m.source_name = Some("auto-camera".to_string());
         log_vmd_summary(&m);
         m
     } else {
@@ -108,7 +119,7 @@ pub fn run_viewer(cfg: ViewerLaunchConfig) -> Result<(), String> {
 
     let mut app = ViewerApp::new(
         motion,
-        score,
+        show,
         cfg.initial_frame,
         cfg.render_options,
         cfg.cache_dir,
@@ -116,8 +127,8 @@ pub fn run_viewer(cfg: ViewerLaunchConfig) -> Result<(), String> {
         cfg.lrc,
     );
     app.model = model;
-    if let Some(p) = &app.audio_path.clone() {
-        app.load_audio(p);
+    if let Some(d) = decoded {
+        app.start_audio(d);
     }
     event_loop
         .run_app(&mut app)
@@ -139,7 +150,7 @@ struct ViewerApp {
     gpu: Option<GpuState>,
     engine: CameraEngine,
     motion: VmdCameraMotion,
-    score: StageScore,
+    show: Option<CityShow>,
     render_options: StageRenderOptions,
     cache_dir: PathBuf,
     audio_path: Option<PathBuf>,
@@ -158,7 +169,7 @@ struct ViewerApp {
 impl ViewerApp {
     fn new(
         motion: VmdCameraMotion,
-        score: StageScore,
+        show: Option<CityShow>,
         initial_frame: u32,
         render_options: StageRenderOptions,
         cache_dir: PathBuf,
@@ -169,7 +180,7 @@ impl ViewerApp {
             gpu: None,
             engine: CameraEngine::default(),
             motion,
-            score,
+            show,
             render_options,
             cache_dir,
             audio_path,
@@ -185,19 +196,16 @@ impl ViewerApp {
         }
     }
 
-    /// 曲を読み込んで再生できるようにする（失敗しても映像だけで続ける）。
-    fn load_audio(&mut self, path: &Path) {
+    /// デコード済みの曲を再生できるようにする（失敗しても映像だけで続ける）。
+    fn start_audio(&mut self, d: lucid_core::decode::DecodedAudio) {
         self.audio = None;
-        let out = decode_audio_file(path)
-            .map_err(|e| e.to_string())
-            .and_then(|d| AudioOut::new(d.samples, usize::from(d.channels), d.sample_rate));
-        match out {
+        match AudioOut::new(d.samples, d.channels, d.sample_rate) {
             Ok(a) => {
-                info!("Audio playback ready: {}", path.display());
+                info!("Audio playback ready");
                 self.audio = Some(a);
                 self.sync_audio();
             }
-            Err(e) => error!("Audio playback unavailable ({}): {e}", path.display()),
+            Err(e) => error!("Audio playback unavailable: {e}"),
         }
     }
 
@@ -232,34 +240,43 @@ impl ViewerApp {
             },
             "lrc" => {
                 self.lrc_path = Some(path.to_path_buf());
-                match load_lrc_file(path, self.score.duration) {
-                    Ok(lines) => {
-                        info!("Loaded {} LRC lines from {}", lines.len(), path.display());
-                        self.score.lyrics = lines;
-                        self.last_error = None;
+                if let Some(show) = self.show.take() {
+                    match analysis::with_lrc(show.score.clone(), path) {
+                        Ok(score) => {
+                            info!("Loaded LRC from {}", path.display());
+                            self.show = Some(show.rescore(score));
+                            self.last_error = None;
+                        }
+                        Err(e) => {
+                            error!("LRC load error: {e}");
+                            self.show = Some(show);
+                            self.last_error = Some(e);
+                        }
                     }
-                    Err(e) => {
-                        error!("LRC load error: {e}");
-                        self.last_error = Some(e.to_string());
-                    }
+                } else {
+                    info!("LRC は曲を読み込んだときに使います: {}", path.display());
                 }
             }
             "mp3" | "flac" | "wav" | "ogg" | "m4a" => {
                 self.audio_path = Some(path.to_path_buf());
-                self.load_audio(path);
-                match load_or_analyze_score(path, self.lrc_path.as_deref(), &self.cache_dir) {
-                    Ok((sc, hit)) => {
+                match analysis::analyze_cached(path, self.lrc_path.as_deref(), &self.cache_dir) {
+                    Ok((decoded, score, hit)) => {
                         info!(
                             cache_hit = hit,
                             "Loaded audio score from {}",
                             path.display()
                         );
-                        self.score = sc;
+                        self.show = Some(CityShow::new(score).with_audio(
+                            decoded.samples.clone(),
+                            decoded.channels,
+                            decoded.sample_rate,
+                        ));
+                        self.start_audio(decoded);
                         self.last_error = None;
                     }
                     Err(e) => {
                         error!("Audio analysis error: {e}");
-                        self.last_error = Some(e.to_string());
+                        self.last_error = Some(e);
                     }
                 }
             }
@@ -272,7 +289,10 @@ impl ViewerApp {
 
     fn max_timeline_frame(&self) -> u32 {
         let vmd_last = self.motion.last_frame().unwrap_or(0);
-        let score_last = (self.score.duration * 30.0).round() as u32;
+        let score_last = self
+            .show
+            .as_ref()
+            .map_or(0, |s| (s.duration() * 30.0).round() as u32);
         let model_last = self.model.as_ref().map_or(0, ModelTrack::last_frame);
         vmd_last.max(score_last).max(model_last)
     }
@@ -283,7 +303,7 @@ impl ViewerApp {
         let last = self.max_timeline_frame();
         let state_str = if self.playing { "PLAY" } else { "PAUSE" };
         let scene_str = match self.render_options.scene_mode {
-            SceneMode::ScanCity => self.render_options.theme.label(),
+            SceneMode::ScanCity => "Lucid City",
             SceneMode::DebugVerification => "DebugP0",
         };
         let lyr_str = if self.render_options.lyrics_enabled {
@@ -301,7 +321,7 @@ impl ViewerApp {
             format!("Lucid Stage | ERROR: {err}")
         } else {
             format!(
-                "Lucid Stage | {name} | F:{}/{last} [{state_str}] | {scene_str} | Luma:{:.2} | Lyr:{lyr_str} Sil:{sil_str} | [Space ←/→ Tab S:Sil T:Lyr C:Theme [/]:Luma P:PNG L:Log]",
+                "Lucid Stage | {name} | F:{}/{last} [{state_str}] | {scene_str} | Luma:{:.2} | Lyr:{lyr_str} Sil:{sil_str} | [Space ←/→ Tab S:Sil T:Lyr [/]:Luma P:PNG L:Log]",
                 self.current_frame, self.render_options.max_luma,
             )
         };
@@ -319,7 +339,7 @@ impl ViewerApp {
             return;
         };
         let t = f64::from(self.current_frame) / 30.0;
-        let cue = self.score.evaluate_cue(t);
+        let sf = self.show.as_mut().map(|s| s.frame(t, &cam, width, height));
         let out_path = frame_png_path(Path::new("output"), u64::from(self.current_frame));
         let mut offscreen = OffscreenPngRenderer::from_device(
             gpu.device.clone(),
@@ -341,13 +361,18 @@ impl ViewerApp {
                 f64::from(self.current_frame),
             );
         }
-        match offscreen.render_stage_to_png(&cam, &cue, self.render_options, &out_path) {
+        match offscreen.render_stage_to_png(
+            &cam,
+            &stage_frame(self.show.as_ref(), sf.as_ref(), t),
+            self.render_options,
+            &out_path,
+        ) {
             Ok(()) => info!("Saved PNG: {}", out_path.display()),
             Err(e) => error!("PNG save failed: {e}"),
         }
     }
 
-    fn dump_current_camera(&self) {
+    fn dump_current_camera(&mut self) {
         let (w, h) = self
             .gpu
             .as_ref()
@@ -358,18 +383,16 @@ impl ViewerApp {
             .evaluate_frame(&self.motion, self.current_frame, w, h)
         {
             let t = f64::from(self.current_frame) / 30.0;
-            let cue = self.score.evaluate_cue(t);
             println!("{}", format_camera_report(&cam, w, h));
-            println!(
-                "[StageCue] t={:.3}s section={} final_chorus={} intensity={:.3} beat={:.3} win={:.3} lyric={:?}",
-                cue.time,
-                cue.section_kind.label_str(),
-                cue.is_final_chorus,
-                cue.intensity,
-                cue.beat_pulse,
-                cue.window_density,
-                cue.active_lyric.as_ref().map(|l| (&l.text, l.confidence)),
-            );
+            if let Some(f) = self.show.as_mut().map(|s| s.frame(t, &cam, w, h)) {
+                println!(
+                    "[Show] t={t:.3}s final_chorus={} intensity={:.3} beat={:.3} lyric={:?}",
+                    f.is_final,
+                    f.intensity,
+                    f.beat,
+                    f.lyric.as_ref().map(|l| &l.text),
+                );
+            }
         }
     }
 
@@ -419,7 +442,8 @@ impl ViewerApp {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let t = f64::from(self.current_frame) / 30.0;
-        let cue = self.score.evaluate_cue(t);
+        let (w, h) = (gpu.config.width, gpu.config.height);
+        let sf = self.show.as_mut().map(|s| s.frame(t, &cam, w, h));
         if let Some(m) = &mut self.model {
             m.update(&gpu.queue, &mut gpu.stage, f64::from(self.current_frame));
         }
@@ -430,11 +454,12 @@ impl ViewerApp {
                 label: Some("viewer_stage_encoder"),
             });
         gpu.stage.render_frame(
+            &gpu.device,
             &gpu.queue,
             &mut encoder,
             &view,
             &cam,
-            &cue,
+            &stage_frame(self.show.as_ref(), sf.as_ref(), t),
             self.render_options,
         );
         gpu.queue.submit(Some(encoder.finish()));
@@ -504,7 +529,7 @@ impl ApplicationHandler for ViewerApp {
         };
         surface.configure(&device, &config);
 
-        let mut stage = StageRenderer::new(&device, format, config.width, config.height);
+        let mut stage = StageRenderer::new(&device, &queue, format, config.width, config.height);
         if let Some(m) = &self.model {
             m.attach(&device, &queue, format, &mut stage);
         }
@@ -585,10 +610,6 @@ impl ApplicationHandler for ViewerApp {
                     }
                     PhysicalKey::Code(KeyCode::KeyT) => {
                         self.render_options.lyrics_enabled = !self.render_options.lyrics_enabled;
-                        self.update_window_title();
-                    }
-                    PhysicalKey::Code(KeyCode::KeyC) => {
-                        self.render_options.theme = self.render_options.theme.next();
                         self.update_window_title();
                     }
                     PhysicalKey::Code(KeyCode::BracketLeft) => {

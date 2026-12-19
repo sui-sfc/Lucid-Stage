@@ -4,7 +4,6 @@ members = [
     "crates/vmd-core",
     "crates/camera-engine",
     "crates/model-engine",
-    "crates/stage-score",
     "crates/renderer",
     "crates/viewer",
 ]
@@ -31,6 +30,9 @@ naga = { version = "30", features = ["wgsl-in"] }
 symphonia = { version = "0.5", features = ["mp3", "flac", "pcm", "wav", "ogg", "vorbis", "aac", "isomp4"] }
 realfft = "3.4"
 cosmic-text = "0.14"
+# Lucid 本体の曲解析と街 (sui-sfc/Lucid)
+lucid-core = { git = "https://github.com/sui-sfc/Lucid", rev = "4ef66185670bdafca5ed8a0280f7d8b8914ed388", default-features = false }
+lucid-city = { git = "https://github.com/sui-sfc/Lucid", rev = "4ef66185670bdafca5ed8a0280f7d8b8914ed388" }
 
 [profile.release]
 lto = "thin"

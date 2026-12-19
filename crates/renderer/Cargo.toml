@@ -1,6 +1,6 @@
 [package]
 name = "renderer"
-description = "wgpu/WGSL SCAN CITY 3D background renderer, building-side lyrics, silhouette preview, PNG capture, and MP4 export"
+description = "Lucid city background (lucid-city), plateau, PMX model, subtitles, silhouette preview, PNG capture, and MP4 export"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,8 @@ license.workspace = true
 [dependencies]
 camera-engine = { path = "../camera-engine" }
 model-engine = { path = "../model-engine" }
-stage-score = { path = "../stage-score" }
+lucid-core.workspace = true
+lucid-city.workspace = true
 bytemuck.workspace = true
 cosmic-text.workspace = true
 glam.workspace = true

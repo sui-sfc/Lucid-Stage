@@ -3,38 +3,40 @@
 //!
 //! リアルタイムプレビュー、PNG 連番、MP4 書き出しのすべてがこの `StageRenderer` を共有する。
 
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 use camera_engine::EvaluatedCamera;
-use stage_score::StageCue;
+use lucid_city::{CityGeometry, CityPass, CityUniform};
 use wgpu::util::DeviceExt;
 
-use crate::city_geometry::{CityPoint, CitySeg, CityVertex, ScanCityGeometry};
-use crate::lyric_wall::LyricWallRenderer;
+use crate::lyric_wall::{ActiveLyric, LyricWallRenderer};
 use crate::pmx_model::{ModelGpu, ModelLook, ModelPose};
 use crate::scene::SceneRenderer;
-use crate::silhouette::build_performer_silhouette;
+use crate::silhouette::{CityVertex, PLATEAU_RADIUS, build_performer_silhouette, build_plateau};
 use crate::theme::{SceneMode, StageRenderOptions};
+
+/// 1 フレーム分の街と演出（`show::CityShow::frame` が作る）。
+pub struct StageFrame<'a> {
+    /// Lucid の街と、このフレームの街の描画パラメータ（カメラは MMD カメラから換算済み）
+    pub city: Option<(&'a Arc<CityGeometry>, &'a CityUniform)>,
+    /// 曲の時刻（秒）
+    pub time: f32,
+    /// 演出の強さ 0..1
+    pub intensity: f32,
+    /// 拍のパルス 0..1
+    pub beat: f32,
+    /// ラスサビ（曲全体で最大の盛り上がり）か
+    pub is_final: bool,
+    /// 縁の光の色（街の走査光の色）
+    pub accent: [f32; 3],
+    /// 字幕に出す歌詞
+    pub lyric: Option<&'a ActiveLyric>,
+}
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// 都市・歌詞・シルエット・PMX モデルが共有する深度（ステンシルは PMX の床影の重なり防止用）。
 pub const STAGE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
-const TRAIN_BUF_CAPACITY: usize = 128;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct CityUniform {
-    view_proj: [[f32; 4]; 4],
-    cam_time: [f32; 4],
-    stage_fx: [f32; 4],
-    screen_cfg: [f32; 4],
-    audio_bands: [f32; 4],
-    scan_radii: [f32; 4],
-    scan_strengths: [f32; 4],
-    col_base: [f32; 4],
-    col_accent: [f32; 4],
-    col_sky_low: [f32; 4],
-    col_sky_high: [f32; 4],
-}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -77,22 +79,8 @@ struct HdrTargets {
 /// P1 SCAN CITY 都市背景（HDR + 2段階ブルーム + ポストプロセス）と P0 検証シーンを切り替えて描画する統合レンダラー。
 pub struct StageRenderer {
     debug_scene: SceneRenderer,
-    city_geom: ScanCityGeometry,
-
-    city_face_pipeline: wgpu::RenderPipeline,
-    city_line_pipeline: wgpu::RenderPipeline,
-    city_point_pipeline: wgpu::RenderPipeline,
-    city_uniform_buf: wgpu::Buffer,
-    city_bg: wgpu::BindGroup,
-
-    city_face_vb: wgpu::Buffer,
-    city_face_count: u32,
-    city_seg_vb: wgpu::Buffer,
-    city_seg_count: u32,
-    city_point_vb: wgpu::Buffer,
-    city_point_count: u32,
-    train_vb: wgpu::Buffer,
-    train_staging: Vec<CitySeg>,
+    /// Lucid 本体と同じスキャン都市の描画（lucid-city）
+    city: CityPass,
 
     bloom_bgl: wgpu::BindGroupLayout,
     bloom_bright_pipeline: wgpu::RenderPipeline,
@@ -111,6 +99,8 @@ pub struct StageRenderer {
     silhouette_bg: wgpu::BindGroup,
     silhouette_vb: wgpu::Buffer,
     silhouette_count: u32,
+    plateau_vb: wgpu::Buffer,
+    plateau_count: u32,
 
     lyric_wall: LyricWallRenderer,
 
@@ -128,6 +118,7 @@ pub struct StageRenderer {
 impl StageRenderer {
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         color_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
@@ -136,211 +127,7 @@ impl StageRenderer {
         let h = height.max(1);
         let debug_scene = SceneRenderer::new(device, color_format, w, h);
 
-        // ── 1. SCAN CITY HDR ジオメトリ & パイプライン ──
-        let city_geom = ScanCityGeometry::build(2026_1218);
-        let city_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("city_stage_uniform"),
-            size: std::mem::size_of::<CityUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let city_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("city_stage_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let city_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("city_stage_bg"),
-            layout: &city_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: city_uniform_buf.as_entire_binding(),
-            }],
-        });
-        let city_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("city_stage_layout"),
-            bind_group_layouts: &[Some(&city_bgl)],
-            immediate_size: 0,
-        });
-        let city_shader = device.create_shader_module(wgpu::include_wgsl!("shaders/city.wgsl"));
-
-        let face_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<CityVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![
-                0 => Float32x3,
-                1 => Float32x3,
-                2 => Float32x4
-            ],
-        };
-        let seg_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<CitySeg>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![
-                0 => Float32x4,
-                1 => Float32x4,
-                2 => Float32x4
-            ],
-        };
-        let point_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<CityPoint>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![
-                0 => Float32x4,
-                1 => Float32x4
-            ],
-        };
-
-        let additive = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-
-        let city_face_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("city_face_pipeline"),
-            layout: Some(&city_layout),
-            vertex: wgpu::VertexState {
-                module: &city_shader,
-                entry_point: Some("vs_face"),
-                compilation_options: Default::default(),
-                buffers: &[Some(face_layout)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: STAGE_DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &city_shader,
-                entry_point: Some("fs_face"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let city_line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("city_line_pipeline"),
-            layout: Some(&city_layout),
-            vertex: wgpu::VertexState {
-                module: &city_shader,
-                entry_point: Some("vs_line"),
-                compilation_options: Default::default(),
-                buffers: &[Some(seg_layout)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: STAGE_DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &city_shader,
-                entry_point: Some("fs_line"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(additive),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let city_point_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("city_point_pipeline"),
-            layout: Some(&city_layout),
-            vertex: wgpu::VertexState {
-                module: &city_shader,
-                entry_point: Some("vs_point"),
-                compilation_options: Default::default(),
-                buffers: &[Some(point_layout)],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: STAGE_DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &city_shader,
-                entry_point: Some("fs_point"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(additive),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let city_face_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("city_face_vb"),
-            contents: bytemuck::cast_slice(&city_geom.face_vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let city_seg_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("city_seg_vb"),
-            contents: bytemuck::cast_slice(&city_geom.segs),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let city_point_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("city_point_vb"),
-            contents: bytemuck::cast_slice(&city_geom.points),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let train_vb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("city_train_vb"),
-            size: (std::mem::size_of::<CitySeg>() * TRAIN_BUF_CAPACITY) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let city = CityPass::new(device, queue, w, h);
 
         // ── 2. 2段階ピラミッド HDR ブルーム ──
         let bloom_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -599,8 +386,7 @@ impl StageRenderer {
 
         let lyric_wall = LyricWallRenderer::new(device, color_format);
         let targets = create_hdr_targets(device, w, h);
-        let bloom_steps =
-            build_bloom_steps(device, &bloom_bgl, &bloom_sampler, &targets, w, h);
+        let bloom_steps = build_bloom_steps(device, &bloom_bgl, &bloom_sampler, &targets, w, h);
         let post_bg = build_post_bg(
             device,
             &post_bgl,
@@ -610,26 +396,16 @@ impl StageRenderer {
         );
         let depth_view = create_depth_view(device, w, h);
 
-        let city_face_count = city_geom.face_vertices.len() as u32;
-        let city_seg_count = city_geom.segs.len() as u32;
-        let city_point_count = city_geom.points.len() as u32;
+        let plateau = build_plateau();
+        let plateau_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("plateau_vb"),
+            contents: bytemuck::cast_slice(&plateau),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
 
         Self {
             debug_scene,
-            city_geom,
-            city_face_pipeline,
-            city_line_pipeline,
-            city_point_pipeline,
-            city_uniform_buf,
-            city_bg,
-            city_face_vb,
-            city_face_count,
-            city_seg_vb,
-            city_seg_count,
-            city_point_vb,
-            city_point_count,
-            train_vb,
-            train_staging: Vec::with_capacity(TRAIN_BUF_CAPACITY),
+            city,
             bloom_bgl,
             bloom_bright_pipeline,
             bloom_blur_pipeline,
@@ -644,6 +420,8 @@ impl StageRenderer {
             silhouette_bg,
             silhouette_vb,
             silhouette_count: sil.len() as u32,
+            plateau_vb,
+            plateau_count: plateau.len() as u32,
             lyric_wall,
             model: None,
             model_posed: false,
@@ -678,6 +456,9 @@ impl StageRenderer {
         let h = height.max(1);
         self.debug_scene.resize(device, w, h);
         if w != self.width || h != self.height {
+            self.city.resize(device, w, h);
+        }
+        if w != self.width || h != self.height {
             self.width = w;
             self.height = h;
             self.targets = create_hdr_targets(device, w, h);
@@ -700,14 +481,16 @@ impl StageRenderer {
         }
     }
 
-    /// 現在のカメラ・演出キュー・表示設定に従って 1 フレームを描画する。
+    /// 現在のカメラ・街・演出・表示設定に従って 1 フレームを描画する。
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         color_view: &wgpu::TextureView,
         camera: &EvaluatedCamera,
-        cue: &StageCue,
+        frame: &StageFrame<'_>,
         options: StageRenderOptions,
     ) {
         if options.scene_mode == SceneMode::DebugVerification {
@@ -716,62 +499,16 @@ impl StageRenderer {
             return;
         }
 
-        let (base, accent, sky_low, sky_high) = options.theme.palette();
-        let is_final = if cue.is_final_chorus { 1.0 } else { 0.0 };
-        let uniform = CityUniform {
-            view_proj: camera.view_proj.to_cols_array_2d(),
-            cam_time: [
-                camera.state.camera_position.x,
-                camera.state.camera_position.y,
-                camera.state.camera_position.z,
-                cue.time as f32,
-            ],
-            stage_fx: [
-                cue.intensity,
-                cue.beat_pulse,
-                cue.scan_radius,
-                cue.window_density,
-            ],
-            screen_cfg: [
-                self.width as f32,
-                self.height as f32,
-                options.max_luma.clamp(0.15, 1.0),
-                is_final,
-            ],
-            audio_bands: [
-                cue.downbeat_pulse,
-                cue.bands[0],
-                cue.bands[1],
-                cue.bands[2],
-            ],
-            scan_radii: cue.scan_radii,
-            scan_strengths: cue.scan_strengths,
-            col_base: [base[0], base[1], base[2], 1.0],
-            col_accent: [accent[0], accent[1], accent[2], 1.0],
-            col_sky_low: [sky_low[0], sky_low[1], sky_low[2], 1.0],
-            col_sky_high: [sky_high[0], sky_high[1], sky_high[2], 1.0],
-        };
-        queue.write_buffer(&self.city_uniform_buf, 0, bytemuck::bytes_of(&uniform));
-
-        self.city_geom
-            .train_segs_into(cue.time, &mut self.train_staging);
-        let train_count = self.train_staging.len().min(TRAIN_BUF_CAPACITY);
-        if train_count > 0 {
-            queue.write_buffer(
-                &self.train_vb,
-                0,
-                bytemuck::cast_slice(&self.train_staging[..train_count]),
-            );
-        }
-
+        let accent = frame.accent;
+        let is_final = if frame.is_final { 1.0 } else { 0.0 };
         let post_uniform = StagePostUniform {
             params: [
                 self.width as f32,
                 self.height as f32,
                 options.max_luma.clamp(0.15, 1.0),
-                cue.time as f32,
+                frame.time,
             ],
-            fx: [cue.intensity, cue.beat_pulse, is_final, 1.0],
+            fx: [frame.intensity, frame.beat, is_final, 0.6],
         };
         queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_uniform));
 
@@ -782,7 +519,7 @@ impl StageRenderer {
                     camera,
                     self.model_look,
                     accent,
-                    cue.intensity,
+                    frame.intensity,
                     (self.width, self.height),
                 );
                 true
@@ -790,77 +527,44 @@ impl StageRenderer {
             _ => false,
         };
         let draw_silhouette = options.silhouette_enabled && !draw_model;
-        if draw_silhouette {
-            let sil_u = SilhouetteUniform {
-                view_proj: camera.view_proj.to_cols_array_2d(),
-                camera_pos: camera.state.camera_position.extend(1.0).to_array(),
-                rim_color: [base[0], base[1], base[2], 1.0],
-            };
-            queue.write_buffer(&self.silhouette_uniform_buf, 0, bytemuck::bytes_of(&sil_u));
-        }
-
-        let draw_lyric = if options.lyrics_enabled {
-            cue.active_lyric.as_ref().is_some_and(|lyric| {
-                self.lyric_wall.prepare(
-                    queue,
-                    lyric,
-                    self.width,
-                    self.height,
-                )
-            })
-        } else {
-            false
+        // 高台とシルエットは同じシェーダー（暗い本体 + 縁の光）
+        let sil_u = SilhouetteUniform {
+            view_proj: camera.view_proj.to_cols_array_2d(),
+            camera_pos: camera.state.camera_position.extend(1.0).to_array(),
+            rim_color: [accent[0], accent[1], accent[2], PLATEAU_RADIUS],
         };
+        queue.write_buffer(&self.silhouette_uniform_buf, 0, bytemuck::bytes_of(&sil_u));
 
-        // ── Pass 1: HDR シーンパス（黒塗り遮蔽面 + 発光ライン + 電車 + 粒子）──
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scan_city_hdr_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.hdr_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: f64::from(sky_high[0]),
-                            g: f64::from(sky_high[1]),
-                            b: f64::from(sky_high[2]),
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+        let draw_lyric = options.lyrics_enabled
+            && frame.lyric.is_some_and(|lyric| {
+                self.lyric_wall
+                    .prepare(queue, lyric, self.width, self.height)
             });
 
-            pass.set_bind_group(0, &self.city_bg, &[]);
-
-            pass.set_pipeline(&self.city_face_pipeline);
-            pass.set_vertex_buffer(0, self.city_face_vb.slice(..));
-            pass.draw(0..self.city_face_count, 0..1);
-
-            pass.set_pipeline(&self.city_line_pipeline);
-            pass.set_vertex_buffer(0, self.city_seg_vb.slice(..));
-            pass.draw(0..6, 0..self.city_seg_count);
-
-            if train_count > 0 {
-                pass.set_vertex_buffer(0, self.train_vb.slice(..));
-                pass.draw(0..6, 0..(train_count as u32));
+        // ── Pass 1: Lucid のスキャン都市 → HDR ──
+        match frame.city {
+            Some((geo, u)) => {
+                self.city
+                    .encode(device, queue, encoder, &self.targets.hdr_view, geo, u);
             }
-
-            pass.set_pipeline(&self.city_point_pipeline);
-            pass.set_vertex_buffer(0, self.city_point_vb.slice(..));
-            pass.draw(0..6, 0..self.city_point_count);
+            None => {
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("stage_hdr_clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.hdr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
         }
 
         // ── Pass 2: 2段階ピラミッドブルーム (6 パス、各ステップ独立 Uniform) ──
@@ -916,8 +620,9 @@ impl StageRenderer {
             &self.post_bg,
         );
 
-        // ── Pass 4: 深度テスト付きオーバーレイ（PMX モデル or シルエット + ビル側面歌詞パネル）──
-        if draw_model || draw_silhouette || draw_lyric {
+        // ── Pass 4: オーバーレイ（高台 + PMX モデル or シルエット + 字幕）──
+        // 街の深度は CityPass の中だけなので、ここでは深度を消してから描く（モデルは高台の上で街より手前）
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stage_overlay_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -932,7 +637,7 @@ impl StageRenderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: Some(wgpu::Operations {
@@ -944,6 +649,11 @@ impl StageRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+
+            pass.set_pipeline(&self.silhouette_pipeline);
+            pass.set_bind_group(0, &self.silhouette_bg, &[]);
+            pass.set_vertex_buffer(0, self.plateau_vb.slice(..));
+            pass.draw(0..self.plateau_count, 0..1);
 
             if let Some(m) = self.model.as_ref().filter(|_| draw_model) {
                 m.draw_overlay(&mut pass);
@@ -1075,12 +785,36 @@ fn build_bloom_steps(
     let wh = targets.wide_h as f32;
 
     [
-        mk_step("bloom_0_bright_tight", &targets.hdr_view, [0.5 / wf, 0.5 / hf, 0.48, 0.35]),
-        mk_step("bloom_1_blur_tight_h", &targets.tight_a_view, [1.0 / tw, 0.0, 0.0, 0.0]),
-        mk_step("bloom_2_blur_tight_v", &targets.tight_b_view, [0.0, 1.0 / th, 0.0, 0.0]),
-        mk_step("bloom_3_down_wide", &targets.tight_a_view, [0.5 / tw, 0.5 / th, 0.0, 0.001]),
-        mk_step("bloom_4_blur_wide_h", &targets.wide_a_view, [1.0 / ww, 0.0, 0.0, 0.0]),
-        mk_step("bloom_5_blur_wide_v", &targets.wide_b_view, [0.0, 1.0 / wh, 0.0, 0.0]),
+        mk_step(
+            "bloom_0_bright_tight",
+            &targets.hdr_view,
+            [0.5 / wf, 0.5 / hf, 0.72, 0.45],
+        ),
+        mk_step(
+            "bloom_1_blur_tight_h",
+            &targets.tight_a_view,
+            [1.0 / tw, 0.0, 0.0, 0.0],
+        ),
+        mk_step(
+            "bloom_2_blur_tight_v",
+            &targets.tight_b_view,
+            [0.0, 1.0 / th, 0.0, 0.0],
+        ),
+        mk_step(
+            "bloom_3_down_wide",
+            &targets.tight_a_view,
+            [0.5 / tw, 0.5 / th, 0.0, 0.001],
+        ),
+        mk_step(
+            "bloom_4_blur_wide_h",
+            &targets.wide_a_view,
+            [1.0 / ww, 0.0, 0.0, 0.0],
+        ),
+        mk_step(
+            "bloom_5_blur_wide_v",
+            &targets.wide_b_view,
+            [0.0, 1.0 / wh, 0.0, 0.0],
+        ),
     ]
 }
 

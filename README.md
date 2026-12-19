@@ -43,7 +43,7 @@ lucid-stage generate-stage-demo --out stage-demo
 
 - `crates/vmd-core`: VMD 0002 カメラデータのバイナリ読み込み・検証・書き出し（GUI / GPU 非依存）
 - `crates/model-engine`: PMX 2.0/2.1 解析、モーション VMD、姿勢評価（FK / IK / 付与 / モーフ / 簡易物理）
-- `crates/stage-score`: 音声デコード（MP3/FLAC/WAV/OGG/AAC）、BPM/ビート・曲構造解析、クライマックス予算制、LRC 歌詞解析、JSON キャッシュ
+- 曲解析と街は Lucid 本体のエンジン（git 依存の `lucid-core` / `lucid-city`）。解析結果は JSON キャッシュ、街は Lucid と同じ演出計画で動き、カメラだけ MMD カメラに差し替える
 - `crates/camera-engine`: チャンネル別三次ベジェ補間、座標変換・投影行列構築、曲構造連動カメラ自動生成、逆変換＆VMD ラウンドトリップ検証
 - `crates/renderer`: SCAN CITY 3D 都市背景、ビル側面 3D 歌詞（白固定・中央セーフゾーン回避）、人型シルエットプレビュー、P0 検証シーン、PNG 連番、MP4 書き出し（Windows Media Foundation / FFmpeg）
 - `crates/viewer` (`lucid-stage`): 3D プレビュービューワー & 各種 CLI
@@ -63,7 +63,7 @@ cargo run -p lucid-stage -- view camera.vmd --audio song.mp3 --lrc song.lrc --si
 # MP4 書き出し（1080p/30fps 既定、歌詞 ON/OFF 一括書き出し・任意音声 mux 対応）
 cargo run -p lucid-stage -- export-mp4 \
   --vmd camera.vmd --audio song.mp3 --lrc song.lrc \
-  --lyrics both --theme mirai --max-luma 0.58 --out output/stage.mp4
+  --lyrics both --max-luma 0.85 --out output/stage.mp4
 
 # 曲構造連動カメラ自動生成＋VMD 書き出し（ラウンドトリップ検証付き）
 cargo run -p lucid-stage -- auto-camera --audio song.mp3 --lrc song.lrc --out output/auto_camera.vmd

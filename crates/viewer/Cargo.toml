@@ -9,7 +9,9 @@ license.workspace = true
 vmd-core = { path = "../vmd-core" }
 camera-engine = { path = "../camera-engine" }
 model-engine = { path = "../model-engine" }
-stage-score = { path = "../stage-score" }
+lucid-core.workspace = true
+encoding_rs.workspace = true
+serde_json.workspace = true
 renderer = { path = "../renderer" }
 cpal = "0.18"
 glam.workspace = true

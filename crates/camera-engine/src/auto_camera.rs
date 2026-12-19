@@ -6,14 +6,42 @@
 //! を満たした `CameraKeyframe` 列を生成する。
 
 use glam::Vec3;
-use stage_score::{Section, SectionKind, StageScore};
-use vmd_core::{
-    CameraKeyframe, ParseOptions, encode_vmd_camera_bytes, parse_vmd_camera_bytes,
-};
+use vmd_core::{CameraKeyframe, ParseOptions, encode_vmd_camera_bytes, parse_vmd_camera_bytes};
 
 use crate::CameraEngine;
 use crate::coordinate::CoordinateConverter;
 use crate::projection::project_world_to_screen;
+
+/// カメラ生成に必要な楽曲構造だけを持つ最小スコア（解析エンジン非依存）。
+#[derive(Debug, Clone, Default)]
+pub struct CameraScore {
+    pub duration: f64,
+    /// ビート時刻 (秒, 昇順)。
+    pub beats: Vec<f64>,
+    pub sections: Vec<Section>,
+    /// 歌詞表示区間 `(start, end)` 秒。
+    pub lyric_spans: Vec<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionKind {
+    Intro,
+    Verse,
+    Build,
+    Chorus,
+    Bridge,
+    Break,
+    Outro,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Section {
+    pub start: f64,
+    pub end: f64,
+    pub kind: SectionKind,
+    pub energy: f32,
+    pub is_final_chorus: bool,
+}
 
 /// 自動カメラ用のなめらかな S 字イーズイン・アウト補間 (24 bytes)。
 pub const SMOOTH_CAMERA_INTERPOLATION: [u8; 24] = [
@@ -76,7 +104,7 @@ pub struct RoundtripReport {
 
 /// `StageScore` のセクション構造・ビート・歌詞区間からカメラキーフレーム列を自動生成する。
 pub fn generate_auto_camera(
-    score: &StageScore,
+    score: &CameraScore,
     config: AutoCameraConfig,
     engine: &CameraEngine,
 ) -> Vec<CameraKeyframe> {
@@ -94,9 +122,7 @@ pub fn generate_auto_camera(
             end: duration,
             kind: SectionKind::Verse,
             energy: 0.5,
-            confidence: 0.8,
             is_final_chorus: false,
-            budget_cap: 0.5,
         }]
     } else {
         score.sections.clone()
@@ -146,15 +172,8 @@ pub fn generate_auto_camera(
             }
 
             // 中央セーフゾーン制約: モデル足元 (0,0,0)〜頭部 (0,17,0) が画面外に出ないよう補正
-            let (safe_target_mmd, safe_dist, safe_fov) = enforce_model_framing(
-                target_mmd,
-                yaw,
-                pitch,
-                dist,
-                fov,
-                config,
-                engine,
-            );
+            let (safe_target_mmd, safe_dist, safe_fov) =
+                enforce_model_framing(target_mmd, yaw, pitch, dist, fov, config, engine);
 
             let kf = build_keyframe_from_orbit(
                 &engine.converter,
@@ -289,9 +308,8 @@ pub fn verify_vmd_roundtrip(
             .evaluate_frame(&re_motion, orig.frame_number, width, height)
             .ok_or_else(|| "re-evaluation failed".to_string())?;
 
-        max_position_err = max_position_err.max(
-            (eval_rt.state.camera_position - eval_again.state.camera_position).length(),
-        );
+        max_position_err = max_position_err
+            .max((eval_rt.state.camera_position - eval_again.state.camera_position).length());
         max_forward_err =
             max_forward_err.max((eval_rt.state.forward - eval_again.state.forward).length());
         max_up_err = max_up_err.max((eval_rt.state.up - eval_again.state.up).length());
@@ -337,14 +355,26 @@ fn archetype_pose(
             let dist = 48.0 - 12.0 * frac;
             let yaw = dir * (-0.18 + 0.24 * frac);
             let pitch = 0.04 + 0.03 * frac;
-            (Vec3::new(dir * 1.2 * (1.0 - frac), anchor_y, 0.0), yaw, pitch, dist, 30)
+            (
+                Vec3::new(dir * 1.2 * (1.0 - frac), anchor_y, 0.0),
+                yaw,
+                pitch,
+                dist,
+                30,
+            )
         }
         SectionKind::Build => {
             // Bメロ: 期待感を高める緩やかな上昇寄り
             let dist = 38.0 - 5.0 * frac;
             let yaw = dir * (0.12 - 0.16 * frac);
             let pitch = 0.08 + 0.05 * frac;
-            (Vec3::new(0.0, anchor_y + 0.5 * frac, 0.0), yaw, pitch, dist, 32)
+            (
+                Vec3::new(0.0, anchor_y + 0.5 * frac, 0.0),
+                yaw,
+                pitch,
+                dist,
+                32,
+            )
         }
         SectionKind::Chorus if sec.is_final_chorus => {
             // ラスサビ: 大きく回り込む
@@ -438,10 +468,8 @@ fn enforce_model_framing(
 
         let inside = match (p_feet, p_head) {
             (Some(pf), Some(ph)) => {
-                let x_ok = pf.x >= w * 0.15
-                    && pf.x <= w * 0.85
-                    && ph.x >= w * 0.15
-                    && ph.x <= w * 0.85;
+                let x_ok =
+                    pf.x >= w * 0.15 && pf.x <= w * 0.85 && ph.x >= w * 0.15 && ph.x <= w * 0.85;
                 let y_ok = ph.y >= h * 0.12 && pf.y <= h * 0.94;
                 x_ok && y_ok
             }
@@ -459,33 +487,33 @@ fn enforce_model_framing(
     (target_mmd, dist, fov)
 }
 
-fn snap_to_nearest_beat(score: &StageScore, t: f64, min_t: f64, max_t: f64) -> f64 {
+fn snap_to_nearest_beat(score: &CameraScore, t: f64, min_t: f64, max_t: f64) -> f64 {
     if score.beats.is_empty() {
         return t.clamp(min_t, max_t);
     }
-    let idx = score.beats.partition_point(|b| b.t < t);
+    let idx = score.beats.partition_point(|&b| b < t);
     let mut best = t;
     let mut best_dist = 0.45_f64;
     for cand in [idx.saturating_sub(1), idx] {
-        if let Some(b) = score.beats.get(cand)
-            && b.t >= min_t
-            && b.t <= max_t
+        if let Some(&b) = score.beats.get(cand)
+            && b >= min_t
+            && b <= max_t
         {
-            let d = (b.t - t).abs();
+            let d = (b - t).abs();
             if d < best_dist {
                 best_dist = d;
-                best = b.t;
+                best = b;
             }
         }
     }
     best
 }
 
-fn has_active_lyric_in_span(score: &StageScore, start: f64, end: f64) -> bool {
+fn has_active_lyric_in_span(score: &CameraScore, start: f64, end: f64) -> bool {
     score
-        .lyrics
+        .lyric_spans
         .iter()
-        .any(|l| l.end >= start && l.start <= end)
+        .any(|&(s, e)| e >= start && s <= end)
 }
 
 fn clamp_delta(prev: f32, target: f32, max_step: f32) -> f32 {
@@ -496,85 +524,26 @@ fn clamp_delta(prev: f32, target: f32, max_step: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stage_score::{AudioEnvelope, Beat, LyricLine, STAGE_SCORE_VERSION};
 
-    fn sample_score() -> StageScore {
-        let mut beats = Vec::new();
-        for i in 0..120 {
-            beats.push(Beat {
-                t: (i as f64) * 0.5,
-                strength: if i % 4 == 0 { 0.9 } else { 0.5 },
-                downbeat: i % 4 == 0,
-            });
-        }
-        StageScore {
-            version: STAGE_SCORE_VERSION,
-            title: "AutoCam Test".to_string(),
+    fn sample_score() -> CameraScore {
+        let sec = |start, end, kind, energy, is_final_chorus| Section {
+            start,
+            end,
+            kind,
+            energy,
+            is_final_chorus,
+        };
+        CameraScore {
             duration: 60.0,
-            bpm: 120.0,
-            beats,
+            beats: (0..120).map(|i| i as f64 * 0.5).collect(),
             sections: vec![
-                Section {
-                    start: 0.0,
-                    end: 10.0,
-                    kind: SectionKind::Intro,
-                    energy: 0.25,
-                    confidence: 0.9,
-                    is_final_chorus: false,
-                    budget_cap: 0.34,
-                },
-                Section {
-                    start: 10.0,
-                    end: 24.0,
-                    kind: SectionKind::Verse,
-                    energy: 0.45,
-                    confidence: 0.9,
-                    is_final_chorus: false,
-                    budget_cap: 0.48,
-                },
-                Section {
-                    start: 24.0,
-                    end: 36.0,
-                    kind: SectionKind::Chorus,
-                    energy: 0.82,
-                    confidence: 0.95,
-                    is_final_chorus: false,
-                    budget_cap: 0.78,
-                },
-                Section {
-                    start: 36.0,
-                    end: 46.0,
-                    kind: SectionKind::Break,
-                    energy: 0.22,
-                    confidence: 0.85,
-                    is_final_chorus: false,
-                    budget_cap: 0.28,
-                },
-                Section {
-                    start: 46.0,
-                    end: 60.0,
-                    kind: SectionKind::Chorus,
-                    energy: 0.98,
-                    confidence: 0.98,
-                    is_final_chorus: true,
-                    budget_cap: 1.0,
-                },
+                sec(0.0, 10.0, SectionKind::Intro, 0.25, false),
+                sec(10.0, 24.0, SectionKind::Verse, 0.45, false),
+                sec(24.0, 36.0, SectionKind::Chorus, 0.82, false),
+                sec(36.0, 46.0, SectionKind::Break, 0.22, false),
+                sec(46.0, 60.0, SectionKind::Chorus, 0.98, true),
             ],
-            envelope: AudioEnvelope {
-                fps: 10.0,
-                energy: vec![128; 601],
-                low: vec![128; 601],
-                mid: vec![128; 601],
-                high: vec![128; 601],
-                onset: vec![64; 601],
-            },
-            lyrics: vec![LyricLine {
-                start: 12.0,
-                end: 18.0,
-                text: "Hand in Hand".to_string(),
-                words: vec![],
-                confidence: 0.95,
-            }],
+            lyric_spans: vec![(12.0, 18.0)],
         }
     }
 
@@ -585,7 +554,11 @@ mod tests {
         let config = AutoCameraConfig::default();
 
         let mut kfs = generate_auto_camera(&score, config, &engine);
-        assert!(kfs.len() >= 6, "expected multiple section keyframes, got {}", kfs.len());
+        assert!(
+            kfs.len() >= 6,
+            "expected multiple section keyframes, got {}",
+            kfs.len()
+        );
 
         // 最小限の手動調整テスト
         let orig_fov = kfs[1].view_angle;
@@ -613,11 +586,7 @@ mod tests {
             "fwd err={}",
             report.max_forward_err
         );
-        assert!(
-            report.max_up_err < 1e-4,
-            "up err={}",
-            report.max_up_err
-        );
+        assert!(report.max_up_err < 1e-4, "up err={}", report.max_up_err);
         assert!(
             report.max_screen_px_err < 0.05,
             "px err={}",
