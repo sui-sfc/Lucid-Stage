@@ -40,7 +40,8 @@ fn fs_sil(in: VertexOut) -> @location(0) vec4<f32> {
         // 高台: 暗い地面に走査光の色の格子、縁は光るリング、崖は下へ向かって消える縦線
         let radius = max(u_sil.rim_color.w, 1.0);
         let acc = u_sil.rim_color.rgb;
-        let base = vec3<f32>(0.006, 0.007, 0.011);
+        // 街の明かりが落ちると (acc → 0) 円盤も闇に溶ける
+        let base = vec3<f32>(0.006, 0.007, 0.011) * min(1.0, max(acc.r, max(acc.g, acc.b)) * 3.0);
         if (n.y > 0.5) {
             let r = length(in.world_pos.xz) / radius;
             let g = in.world_pos.xz / 6.0;

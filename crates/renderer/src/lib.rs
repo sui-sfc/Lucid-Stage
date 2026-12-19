@@ -16,6 +16,7 @@ pub mod pmx_model;
 pub mod scene;
 pub mod show;
 pub mod silhouette;
+pub mod sparkle;
 pub mod theme;
 
 use std::path::PathBuf;
@@ -78,6 +79,7 @@ mod tests {
         validate_wgsl("lyric_wall.wgsl", include_str!("shaders/lyric_wall.wgsl"));
         validate_wgsl("nv12.wgsl", include_str!("shaders/nv12.wgsl"));
         validate_wgsl("pmx_model.wgsl", include_str!("shaders/pmx_model.wgsl"));
+        validate_wgsl("sparkle.wgsl", include_str!("shaders/sparkle.wgsl"));
     }
 
     #[test]

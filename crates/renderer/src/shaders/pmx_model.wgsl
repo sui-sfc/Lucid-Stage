@@ -10,7 +10,7 @@ struct Globals {
     accent_color: vec4<f32>,
     // x=モデルの明るさ y=縁の光 z=影の濃さ w=演出の強さ (0..1)
     model_params: vec4<f32>,
-    // x,y=解像度 z=出力が sRGB なら 1 (表示空間の色をリニアへ戻す)
+    // x,y=解像度 z=出力が sRGB なら 1 (表示空間の色をリニアへ戻す) w=これより下は消える高さ
     screen: vec4<f32>,
 };
 
@@ -117,12 +117,25 @@ fn shade(i: VOut) -> vec4<f32> {
     return vec4<f32>(color, alpha);
 }
 
+// 曲の終わり: 足元から光になって消える。消失ラインの近くは光る (0..1)
+fn vanish_glow(world: vec3<f32>) -> f32 {
+    let cell = floor(world * 1.5);
+    let n = fract(sin(dot(cell, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+    let d = world.y - (g.screen.w + n * 1.6);
+    if (d < 0.0) {
+        discard;
+    }
+    return 1.0 - smoothstep(0.0, 1.4, d);
+}
+
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
-    let c = shade(i);
+    let glow = vanish_glow(i.world);
+    var c = shade(i);
     if (c.a < 0.004) {
         discard;
     }
+    c = vec4<f32>(c.rgb + (g.accent_color.rgb * 1.2 + vec3<f32>(0.6)) * glow, max(c.a, glow));
     return encode_out(c);
 }
 
@@ -147,6 +160,7 @@ fn vs_edge(v: VIn) -> VOut {
 
 @fragment
 fn fs_edge(i: VOut) -> @location(0) vec4<f32> {
+    let glow = vanish_glow(i.world);
     var a = mat.edge_color.a * mat.diffuse.a;
     if (mat.misc.y > 0.5) {
         a *= textureSample(tex, samp, i.uv).a;
@@ -154,7 +168,7 @@ fn fs_edge(i: VOut) -> @location(0) vec4<f32> {
     if (a < 0.1) {
         discard;
     }
-    return encode_out(vec4<f32>(mat.edge_color.rgb * g.model_params.x, a));
+    return encode_out(vec4<f32>(mat.edge_color.rgb * g.model_params.x + g.accent_color.rgb * glow, a));
 }
 
 // 床への影: 光の方向へ y=0 に押しつぶす (ステンシルで重なりを 1 回だけ塗る)

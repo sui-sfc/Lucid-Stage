@@ -114,8 +114,19 @@ pub struct ModelGpu {
     materials: Vec<GpuMaterial>,
     pipelines: Pipelines,
     bones: usize,
+    /// 光の粒の出どころにする頂点（番号・ボーン・重み・初期位置）
+    sparkle_src: Vec<SparkleSource>,
+    /// モデルの高さの範囲（初期姿勢, MMD 単位）
+    y_range: (f32, f32),
     /// 読めなかったテクスチャ（警告表示用）
     pub missing_textures: Vec<String>,
+}
+
+struct SparkleSource {
+    index: usize,
+    joints: [u32; 4],
+    weights: [f32; 4],
+    rest: Vec3,
 }
 
 /// テクスチャのパスを、大文字小文字の違いも許して探す（Windows で作られたモデルを他 OS で読むため）。
@@ -455,6 +466,25 @@ impl ModelGpu {
             ],
         });
 
+        let n = model.vertices.len().max(1);
+        let stride = n.div_ceil(crate::sparkle::MAX_SPARKLES).max(1);
+        let sparkle_src = statics
+            .iter()
+            .enumerate()
+            .step_by(stride)
+            .map(|(index, sv)| SparkleSource {
+                index,
+                joints: sv.joints,
+                weights: sv.weights,
+                rest: model.vertices[index].position,
+            })
+            .collect();
+        let y_range = model
+            .vertices
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), v| {
+                (a.min(v.position.y), b.max(v.position.y))
+            });
         Self {
             pipelines: Pipelines::new(device, &globals_bgl, &mat_bgl, color_format),
             globals_buf,
@@ -466,6 +496,12 @@ impl ModelGpu {
             index_buf,
             materials,
             bones: model.bones.len(),
+            sparkle_src,
+            y_range: if y_range.0 <= y_range.1 {
+                y_range
+            } else {
+                (0.0, 20.0)
+            },
             missing_textures: missing,
         }
     }
@@ -484,7 +520,30 @@ impl ModelGpu {
         }
     }
 
+    /// モデルの高さの範囲（MMD 単位）。
+    pub(crate) fn y_range(&self) -> (f32, f32) {
+        self.y_range
+    }
+
+    /// 粒の出どころの点を今の姿勢でスキニングして返す（Lucid 右手系）。
+    pub(crate) fn sparkle_points(&self, pose: &ModelPose<'_>, out: &mut Vec<Vec3>) {
+        out.clear();
+        for s in &self.sparkle_src {
+            let p = pose.positions.get(s.index).copied().unwrap_or(s.rest);
+            let mut q = Vec3::ZERO;
+            for (j, w) in s.joints.iter().zip(s.weights) {
+                if w > 0.0
+                    && let Some(m) = pose.skin.get(*j as usize)
+                {
+                    q += m.transform_point3(p) * w;
+                }
+            }
+            out.push(Vec3::new(q.x, q.y, -q.z));
+        }
+    }
+
     /// カメラと見た目を GPU へ送る。描画パスを始める前に呼ぶ。
+    /// `cut_y` より下は消える（曲の終わりの演出。使わないときは `f32::MIN`）。
     pub(crate) fn upload_frame(
         &self,
         queue: &wgpu::Queue,
@@ -493,6 +552,7 @@ impl ModelGpu {
         accent: [f32; 3],
         intensity: f32,
         size: (u32, u32),
+        cut_y: f32,
     ) {
         let globals = Globals {
             view_proj: camera.view_proj.to_cols_array_2d(),
@@ -504,7 +564,7 @@ impl ModelGpu {
                 size.0 as f32,
                 size.1 as f32,
                 if self.srgb_out { 1.0 } else { 0.0 },
-                0.0,
+                cut_y.max(-1e6),
             ],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));

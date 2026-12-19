@@ -14,6 +14,7 @@ use crate::lyric_wall::{ActiveLyric, LyricWallRenderer};
 use crate::pmx_model::{ModelGpu, ModelLook, ModelPose};
 use crate::scene::SceneRenderer;
 use crate::silhouette::{CityVertex, PLATEAU_RADIUS, build_performer_silhouette, build_plateau};
+use crate::sparkle::{SparkleRenderer, VANISH_SWEEP_SECS};
 use crate::theme::{SceneMode, StageRenderOptions};
 
 /// 1 フレーム分の街と演出（`show::CityShow::frame` が作る）。
@@ -30,6 +31,8 @@ pub struct StageFrame<'a> {
     pub is_final: bool,
     /// 縁の光の色（街の走査光の色）
     pub accent: [f32; 3],
+    /// モデルが光になって消え始めてからの秒数（0 以下なら消えない）
+    pub vanish: f32,
     /// 字幕に出す歌詞
     pub lyric: Option<&'a ActiveLyric>,
 }
@@ -106,6 +109,8 @@ pub struct StageRenderer {
 
     model: Option<ModelGpu>,
     model_posed: bool,
+    sparkle: SparkleRenderer,
+    sparkle_base: Vec<glam::Vec3>,
     /// PMX モデルの見た目（明るさ・縁の光・影）
     pub model_look: ModelLook,
 
@@ -425,6 +430,8 @@ impl StageRenderer {
             lyric_wall,
             model: None,
             model_posed: false,
+            sparkle: SparkleRenderer::new(device, color_format),
+            sparkle_base: Vec::new(),
             model_look: ModelLook::default(),
             targets,
             depth_view,
@@ -447,6 +454,7 @@ impl StageRenderer {
     pub fn set_model_pose(&mut self, queue: &wgpu::Queue, pose: &ModelPose<'_>) {
         if let Some(m) = &self.model {
             m.upload_pose(queue, pose);
+            m.sparkle_points(pose, &mut self.sparkle_base);
             self.model_posed = true;
         }
     }
@@ -512,26 +520,56 @@ impl StageRenderer {
         };
         queue.write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&post_uniform));
 
+        let mut draw_sparkle = false;
         let draw_model = match &self.model {
             Some(m) if self.model_posed => {
+                // 曲の終わり: 足元から上へ光の粒になって消える
+                let (y0, y1) = m.y_range();
+                let k = (frame.vanish / VANISH_SWEEP_SECS).clamp(0.0, 1.0);
+                let cut_y = if frame.vanish > 0.0 {
+                    y0 - 1.6 + (y1 - y0 + 3.2) * k
+                } else {
+                    f32::MIN
+                };
+                let mut look = self.model_look;
+                look.shadow *= 1.0 - k;
                 m.upload_frame(
                     queue,
                     camera,
-                    self.model_look,
+                    look,
                     accent,
                     frame.intensity,
                     (self.width, self.height),
+                    cut_y,
+                );
+                draw_sparkle = self.sparkle.prepare(
+                    queue,
+                    camera.view_proj,
+                    camera.view,
+                    &self.sparkle_base,
+                    (y0, y1),
+                    frame.vanish,
+                    accent,
                 );
                 true
             }
             _ => false,
         };
         let draw_silhouette = options.silhouette_enabled && !draw_model;
+        // 曲の終わりに街の明かりが落ちると、円盤の光も一緒に消える
+        let lit = frame.city.map_or(1.0, |(_, u)| {
+            1.0 - u.power[0] * ((u.power[1] - 6.0) / 30.0).clamp(0.0, 1.0)
+        });
         // 高台とシルエットは同じシェーダー（暗い本体 + 縁の光）
         let sil_u = SilhouetteUniform {
             view_proj: camera.view_proj.to_cols_array_2d(),
             camera_pos: camera.state.camera_position.extend(1.0).to_array(),
-            rim_color: [accent[0], accent[1], accent[2], PLATEAU_RADIUS],
+            rim_color: [
+                accent[0] * lit,
+                accent[1] * lit,
+                accent[2] * lit,
+                PLATEAU_RADIUS,
+            ],
         };
         queue.write_buffer(&self.silhouette_uniform_buf, 0, bytemuck::bytes_of(&sil_u));
 
@@ -656,6 +694,9 @@ impl StageRenderer {
 
             if let Some(m) = self.model.as_ref().filter(|_| draw_model) {
                 m.draw_overlay(&mut pass);
+            }
+            if draw_sparkle {
+                self.sparkle.draw(&mut pass);
             }
 
             if draw_silhouette {

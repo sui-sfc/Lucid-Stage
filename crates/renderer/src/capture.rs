@@ -252,6 +252,7 @@ impl OffscreenPngRenderer {
             is_final: false,
             accent: [1.0; 3],
             lyric: None,
+            vanish: 0.0,
         };
         let opts = StageRenderOptions {
             scene_mode: SceneMode::DebugVerification,

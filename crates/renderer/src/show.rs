@@ -35,7 +35,14 @@ pub struct ShowFrame {
     pub is_final: bool,
     pub accent: [f32; 3],
     pub lyric: Option<ActiveLyric>,
+    /// モデルが光になって消え始めてからの秒数（0 以下なら消えない）
+    pub vanish: f32,
 }
+
+/// 曲の終わりに街の明かりが落ちていく秒数（Lucid の飛行ルートの終わりと同じ）。
+const FINALE_SECS: f64 = 6.0;
+/// モデルが消え始めるのは、街の明かりが落ち始める何秒前か。
+const VANISH_LEAD_SECS: f64 = 1.5;
 
 /// 曲 1 本ぶんの街 (ジオメトリと演出計画)。
 pub struct CityShow {
@@ -45,6 +52,8 @@ pub struct CityShow {
     /// 高台の上面の中心 (街の座標)
     site: Vec3,
     final_chorus: Option<(f64, f64)>,
+    /// 街の明かりが落ち始める時刻（短い曲では無し）
+    finale: f64,
     /// 再生位置の PCM をその場で FFT し、Lucid と同じスペアナ (走査光の揺らぎ) を出す
     pcm: Option<Pcm>,
 }
@@ -86,12 +95,24 @@ impl CityShow {
             .find(|s| matches!(s.kind, SectionKind::Chorus | SectionKind::Climax))
             .map(|s| (s.start, s.end));
         let site = Vec3::new(c[0], PLATEAU_HEIGHT, c[1]);
+        // 曲の終わり = 最後の拍の少しあと（末尾の無音は含めない）
+        let m = &score.music;
+        let end = m
+            .beats
+            .last()
+            .map_or(m.duration, |b| (b.t + 1.0).min(m.duration));
+        let finale = if m.duration > 20.0 {
+            end - FINALE_SECS
+        } else {
+            f64::INFINITY
+        };
         Self {
             score,
             geo,
             plan,
             site,
             final_chorus,
+            finale,
             pcm: None,
         }
     }
@@ -225,6 +246,16 @@ impl CityShow {
         u.cam[2] = eye.z;
         u.focus[0] = eye.x;
         u.focus[1] = eye.z;
+        // 曲の終わり: Lucid と同じく、カメラの真下から外へ街の明かりが落ちていく (境目は白く光る)
+        if t >= self.finale {
+            let a = ((t - self.finale) / FINALE_SECS) as f32;
+            u.power = if a >= 1.0 {
+                [1.0, 1e4, 0.0, 0.0]
+            } else {
+                let s = (a / 0.1).clamp(0.0, 1.0);
+                [s * s * (3.0 - 2.0 * s), 6.0 + 240.0 * a.powf(1.4), 0.0, 0.0]
+            };
+        }
         // 走査光・小節頭のピンは高台 (モデル) から広がる
         for v in [&mut u.scan, &mut u.scan2, &mut u.ping] {
             v[0] = lift.x;
@@ -243,6 +274,7 @@ impl CityShow {
             is_final: self.final_chorus.is_some_and(|(a, b)| a <= t && t < b),
             accent: scan,
             lyric: self.lyric_at(t),
+            vanish: (t - (self.finale - VANISH_LEAD_SECS)) as f32,
         }
     }
 
@@ -351,6 +383,7 @@ impl ShowFrame {
             is_final: self.is_final,
             accent: self.accent,
             lyric: self.lyric.as_ref(),
+            vanish: self.vanish,
         }
     }
 }
@@ -366,6 +399,7 @@ impl StageFrame<'_> {
             is_final: false,
             accent: [1.0, 0.55, 0.25],
             lyric: None,
+            vanish: 0.0,
         }
     }
 }
