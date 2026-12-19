@@ -37,11 +37,24 @@ fn vs_sil(in: VertexIn) -> VertexOut {
 fn fs_sil(in: VertexOut) -> @location(0) vec4<f32> {
     let n = normalize(in.world_normal);
     if (in.kind > 3.5) {
-        // 高台: 暗い地面 + 縁に走査光の色の細い線
-        let r = length(in.world_pos.xz) / max(u_sil.rim_color.w, 1.0);
-        let edge = smoothstep(0.985, 1.0, r) * step(0.5, n.y);
-        let base = vec3<f32>(0.004, 0.005, 0.008);
-        return vec4<f32>(base + u_sil.rim_color.rgb * edge * 0.8, 1.0);
+        // 高台: 暗い地面に走査光の色の格子、縁は光るリング、崖は下へ向かって消える縦線
+        let radius = max(u_sil.rim_color.w, 1.0);
+        let acc = u_sil.rim_color.rgb;
+        let base = vec3<f32>(0.006, 0.007, 0.011);
+        if (n.y > 0.5) {
+            let r = length(in.world_pos.xz) / radius;
+            let g = in.world_pos.xz / 6.0;
+            let d = abs(fract(g - 0.5) - 0.5) / max(fwidth(g), vec2<f32>(1e-4));
+            let grid = 1.0 - min(min(d.x, d.y), 1.0);
+            let ring = smoothstep(0.97, 0.995, r) + 0.35 * smoothstep(0.80, 0.82, r) * (1.0 - smoothstep(0.82, 0.84, r));
+            return vec4<f32>(base + acc * (grid * 0.10 * (1.0 - 0.5 * r) + ring * 0.9), 1.0);
+        }
+        let depth = clamp(-in.world_pos.y / 60.0, 0.0, 1.0);
+        let a = atan2(in.world_pos.z, in.world_pos.x) * 24.0;
+        let da = abs(fract(a) - 0.5) / max(fwidth(a), 1e-4);
+        let lines = (1.0 - min(da, 1.0)) * (1.0 - depth);
+        let lip = 1.0 - smoothstep(0.0, 0.06, depth);
+        return vec4<f32>(base + acc * (lines * 0.25 + lip * 0.6), 1.0);
     }
     let view_dir = normalize(u_sil.camera_pos.xyz - in.world_pos);
     let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 2.3);

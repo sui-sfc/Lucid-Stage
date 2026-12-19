@@ -18,8 +18,8 @@ pub struct CityVertex {
 }
 
 /// モデルが立つ高台の半径と高さ（MMD 単位）。街は高台の下に広がる（`show` の換算で一致させる）。
-pub const PLATEAU_RADIUS: f32 = 60.0;
-pub const PLATEAU_DEPTH: f32 = 25.0;
+pub const PLATEAU_RADIUS: f32 = 45.0;
+pub const PLATEAU_DEPTH: f32 = 60.0;
 
 /// 高台（上面 y=0 の円盤 + 崖）。
 pub fn build_plateau() -> Vec<CityVertex> {

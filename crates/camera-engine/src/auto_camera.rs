@@ -71,8 +71,8 @@ impl Default for AutoCameraConfig {
     fn default() -> Self {
         Self {
             performer_anchor_y: 10.5,
-            lyric_max_angular_speed: 0.24,
-            lyric_max_linear_speed: 4.5,
+            lyric_max_angular_speed: 0.6,
+            lyric_max_linear_speed: 40.0,
             width: 1920,
             height: 1080,
         }
@@ -335,6 +335,37 @@ pub fn verify_vmd_roundtrip(
 }
 
 /// セクション種別ごとのカメラワーク型（仕様書 6 節）。
+/// カットの種類。同じ構図が続かないよう、セクションごとに順番に使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shot {
+    /// 引きの俯瞰: ミクは小さく、高台の下に広がる街と遠景を見せる
+    Wide,
+    /// 高い位置から見下ろすクレーン
+    Crane,
+    /// 全身〜膝上
+    Medium,
+    /// 顔のアップ
+    Close,
+    /// あおり: 下から見上げて背後の高層群を入れる
+    Low,
+    /// 背後から: ミク越しに正面の低い街並みと遠景を見せる
+    Behind,
+}
+
+fn pick_shot(sec: &Section, sec_idx: usize, step: usize) -> Shot {
+    use Shot::*;
+    let seq: &[Shot] = match sec.kind {
+        SectionKind::Intro => &[Wide, Crane, Medium],
+        SectionKind::Verse => &[Medium, Close, Low, Behind],
+        SectionKind::Build => &[Low, Medium, Crane],
+        SectionKind::Chorus if sec.is_final_chorus => &[Wide, Behind, Close, Crane, Low],
+        SectionKind::Chorus => &[Crane, Medium, Behind, Wide],
+        SectionKind::Break | SectionKind::Bridge => &[Behind, Wide, Crane],
+        SectionKind::Outro => &[Medium, Wide, Crane],
+    };
+    seq[(sec_idx * 2 + step) % seq.len()]
+}
+
 fn archetype_pose(
     sec: &Section,
     sec_idx: usize,
@@ -342,69 +373,18 @@ fn archetype_pose(
     anchor_y: f32,
 ) -> (Vec3, f32, f32, f32, u32) {
     let dir = if sec_idx % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
-    match sec.kind {
-        SectionKind::Intro => {
-            // ゆっくり引いて全体を見せる
-            let dist = 38.0 + 10.0 * frac;
-            let yaw = -0.15 + 0.25 * frac;
-            let pitch = 0.06;
-            (Vec3::new(0.0, anchor_y + 1.0, 0.0), yaw, pitch, dist, 32)
-        }
-        SectionKind::Verse => {
-            // Aメロ: ゆっくり寄る
-            let dist = 48.0 - 12.0 * frac;
-            let yaw = dir * (-0.18 + 0.24 * frac);
-            let pitch = 0.04 + 0.03 * frac;
-            (
-                Vec3::new(dir * 1.2 * (1.0 - frac), anchor_y, 0.0),
-                yaw,
-                pitch,
-                dist,
-                30,
-            )
-        }
-        SectionKind::Build => {
-            // Bメロ: 期待感を高める緩やかな上昇寄り
-            let dist = 38.0 - 5.0 * frac;
-            let yaw = dir * (0.12 - 0.16 * frac);
-            let pitch = 0.08 + 0.05 * frac;
-            (
-                Vec3::new(0.0, anchor_y + 0.5 * frac, 0.0),
-                yaw,
-                pitch,
-                dist,
-                32,
-            )
-        }
-        SectionKind::Chorus if sec.is_final_chorus => {
-            // ラスサビ: 大きく回り込む
-            let dist = 54.0 - 6.0 * (frac * std::f32::consts::PI).sin();
-            let yaw = dir * (-0.75 + 1.50 * frac);
-            let pitch = 0.14 - 0.06 * (frac * std::f32::consts::PI).sin();
-            (Vec3::new(0.0, anchor_y + 0.6, 0.0), yaw, pitch, dist, 36)
-        }
-        SectionKind::Chorus => {
-            // サビ: 引いて回る
-            let dist = 42.0 + 10.0 * frac;
-            let yaw = dir * (-0.42 + 0.84 * frac);
-            let pitch = 0.10;
-            (Vec3::new(0.0, anchor_y + 0.4, 0.0), yaw, pitch, dist, 34)
-        }
-        SectionKind::Break | SectionKind::Bridge => {
-            // 間奏: 都市を横切る（左右トラバース）
-            let x = dir * (-5.5 + 11.0 * frac);
-            let dist = 50.0;
-            let yaw = dir * (-0.30 + 0.60 * frac);
-            let pitch = 0.12;
-            (Vec3::new(x, anchor_y + 1.2, 0.0), yaw, pitch, dist, 34)
-        }
-        SectionKind::Outro => {
-            // アウトロ: 静かに引いて余韻を残す
-            let dist = 42.0 + 16.0 * frac;
-            let yaw = dir * 0.12 * (1.0 - frac);
-            let pitch = 0.08 + 0.04 * frac;
-            (Vec3::new(0.0, anchor_y + 1.0, 0.0), yaw, pitch, dist, 32)
-        }
+    let step = (frac * 4.0).round() as usize;
+    // セクションごとに回り込む向き・量を変える
+    let yaw0 = dir * (0.25 + 0.18 * (sec_idx % 3) as f32);
+    let e = sec.energy.clamp(0.0, 1.0);
+    let at = |dy: f32| Vec3::new(0.0, anchor_y + dy, 0.0);
+    match pick_shot(sec, sec_idx, step) {
+        Shot::Wide => (at(0.0), yaw0, 0.26, 130.0 + 30.0 * e, 40),
+        Shot::Crane => (at(-2.0), -yaw0 * 1.6, 0.62, 70.0 + 15.0 * e, 38),
+        Shot::Medium => (at(0.0), yaw0 * 0.7, 0.06, 44.0, 32),
+        Shot::Close => (at(4.0), yaw0 * 0.4, 0.04, 20.0, 26),
+        Shot::Low => (at(4.0), -yaw0, -0.16, 32.0, 40),
+        Shot::Behind => (at(2.0), std::f32::consts::PI + yaw0 * 1.4, 0.18, 40.0, 42),
     }
 }
 
@@ -447,7 +427,7 @@ fn enforce_model_framing(
 ) -> (Vec3, f32, u32) {
     let w = config.width as f32;
     let h = config.height as f32;
-    let feet = CoordinateConverter::mmd_point_to_lucid(Vec3::new(0.0, 0.0, 0.0));
+    let chest = CoordinateConverter::mmd_point_to_lucid(Vec3::new(0.0, 11.0, 0.0));
     let head = CoordinateConverter::mmd_point_to_lucid(Vec3::new(0.0, 17.0, 0.0));
 
     for _ in 0..8 {
@@ -463,14 +443,15 @@ fn enforce_model_framing(
         let state = engine.converter.to_lucid_camera(&raw);
         let vp = engine.projection.build(&state, config.width, config.height) * state.view_matrix();
 
-        let p_feet = project_world_to_screen(vp, feet, config.width, config.height);
+        let p_chest = project_world_to_screen(vp, chest, config.width, config.height);
         let p_head = project_world_to_screen(vp, head, config.width, config.height);
 
-        let inside = match (p_feet, p_head) {
-            (Some(pf), Some(ph)) => {
+        // 頭と胸は必ず画面内 (足元は寄りのカットでは切れてよい)
+        let inside = match (p_chest, p_head) {
+            (Some(pc), Some(ph)) => {
                 let x_ok =
-                    pf.x >= w * 0.15 && pf.x <= w * 0.85 && ph.x >= w * 0.15 && ph.x <= w * 0.85;
-                let y_ok = ph.y >= h * 0.12 && pf.y <= h * 0.94;
+                    pc.x >= w * 0.15 && pc.x <= w * 0.85 && ph.x >= w * 0.15 && ph.x <= w * 0.85;
+                let y_ok = ph.y >= h * 0.08 && pc.y <= h * 0.94;
                 x_ok && y_ok
             }
             _ => false,
@@ -481,7 +462,7 @@ fn enforce_model_framing(
         // 画面外にはみ出す場合は注視点をモデル中心側へ戻しつつ距離を引く
         target_mmd.x *= 0.65;
         target_mmd.y = target_mmd.y * 0.6 + config.performer_anchor_y * 0.4;
-        dist = (dist + 6.0).min(80.0);
+        dist = (dist + 6.0).min(180.0);
     }
 
     (target_mmd, dist, fov)

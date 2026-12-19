@@ -69,11 +69,12 @@ impl CityShow {
         let c = pick_site(&CityGeometry::generate(seed, &prof));
         prof.clearing = Some(Clearing {
             center: c,
-            radius: PLATEAU_RADIUS * MMD_TO_CITY + 3.0,
+            radius: PLATEAU_RADIUS * MMD_TO_CITY + 2.0,
             front: [0.0, 1.0],
-            front_half_angle: 0.95,
-            front_radius: 25.0,
-            front_max_height: PLATEAU_HEIGHT + 0.6,
+            // 周囲は高台より低い街並みにして、その先の高層群・遠景まで見通せるようにする
+            front_half_angle: std::f32::consts::PI,
+            front_radius: 18.0,
+            front_max_height: PLATEAU_HEIGHT * 0.6,
         });
         let geo = Arc::new(CityGeometry::generate(seed, &prof));
         let plan = CityPlan::new(&score, &geo, false);
