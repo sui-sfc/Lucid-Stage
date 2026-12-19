@@ -965,7 +965,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "lucid-city"
 version = "0.7.0"
-source = "git+https://github.com/sui-sfc/Lucid?rev=4ef66185670bdafca5ed8a0280f7d8b8914ed388#4ef66185670bdafca5ed8a0280f7d8b8914ed388"
+source = "git+https://github.com/sui-sfc/Lucid?rev=749fa9bb093f40a68e8f3a10be1c6530a1a4fa69#749fa9bb093f40a68e8f3a10be1c6530a1a4fa69"
 dependencies = [
  "bytemuck",
  "lucid-core",
@@ -975,7 +975,7 @@ dependencies = [
 [[package]]
 name = "lucid-core"
 version = "0.7.0"
-source = "git+https://github.com/sui-sfc/Lucid?rev=4ef66185670bdafca5ed8a0280f7d8b8914ed388#4ef66185670bdafca5ed8a0280f7d8b8914ed388"
+source = "git+https://github.com/sui-sfc/Lucid?rev=749fa9bb093f40a68e8f3a10be1c6530a1a4fa69#749fa9bb093f40a68e8f3a10be1c6530a1a4fa69"
 dependencies = [
  "anyhow",
  "encoding_rs",
