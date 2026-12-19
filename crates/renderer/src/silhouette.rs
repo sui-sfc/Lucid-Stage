@@ -16,15 +16,17 @@ pub struct CityVertex {
     /// `[0.0, 0.0, 3.0, 0.0]`（予備）
     pub uv_meta: [f32; 4],
 }
-
+/// モデルが立つ空中の円盤の半径と、街の地面からの高さ（MMD 単位）。`show` の換算で街と合わせる。
 /// モデルが立つ高台の半径と高さ（MMD 単位）。街は高台の下に広がる（`show` の換算で一致させる）。
 pub const PLATEAU_RADIUS: f32 = 45.0;
 pub const PLATEAU_DEPTH: f32 = 60.0;
+/// 空中に浮かぶ円盤の厚み (MMD 単位)
+pub const DISC_THICKNESS: f32 = 2.5;
 
 /// 高台（上面 y=0 の円盤 + 崖）。
 pub fn build_plateau() -> Vec<CityVertex> {
     let steps = 128;
-    let mut out = Vec::with_capacity(steps * 9);
+    let mut out = Vec::with_capacity(steps * 12);
     let v = |p: Vec3, n: Vec3| CityVertex {
         position: CoordinateConverter::mmd_point_to_lucid(p).to_array(),
         normal: CoordinateConverter::mmd_dir_to_lucid(n).to_array(),
@@ -34,12 +36,17 @@ pub fn build_plateau() -> Vec<CityVertex> {
         let a = (i % steps) as f32 / steps as f32 * std::f32::consts::TAU;
         Vec3::new(a.cos() * PLATEAU_RADIUS, y, a.sin() * PLATEAU_RADIUS)
     };
+    let bottom = Vec3::new(0.0, -DISC_THICKNESS, 0.0);
     for i in 0..steps {
         let (p0, p1) = (rim(i, 0.0), rim(i + 1, 0.0));
+        let (q0, q1) = (rim(i, -DISC_THICKNESS), rim(i + 1, -DISC_THICKNESS));
+        // 上面
         out.extend([v(Vec3::ZERO, Vec3::Y), v(p0, Vec3::Y), v(p1, Vec3::Y)]);
+        // 縁
         let n = ((p0 + p1) * 0.5).normalize();
-        let (q0, q1) = (rim(i, -PLATEAU_DEPTH), rim(i + 1, -PLATEAU_DEPTH));
         out.extend([v(p0, n), v(p1, n), v(q1, n), v(p0, n), v(q1, n), v(q0, n)]);
+        // 底面
+        out.extend([v(bottom, -Vec3::Y), v(q1, -Vec3::Y), v(q0, -Vec3::Y)]);
     }
     out
 }

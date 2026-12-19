@@ -542,29 +542,28 @@ impl StageRenderer {
             });
 
         // ── Pass 1: Lucid のスキャン都市 → HDR ──
-        match frame.city {
-            Some((geo, u)) => {
-                self.city
-                    .encode(device, queue, encoder, &self.targets.hdr_view, geo, u);
-            }
-            None => {
-                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("stage_hdr_clear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.targets.hdr_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
+        // 街のパスは前の内容に重ねて描く (LoadOp::Load) ので、毎フレーム先に消す
+        {
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("stage_hdr_clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.hdr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        if let Some((geo, u)) = frame.city {
+            self.city
+                .encode(device, queue, encoder, &self.targets.hdr_view, geo, u);
         }
 
         // ── Pass 2: 2段階ピラミッドブルーム (6 パス、各ステップ独立 Uniform) ──

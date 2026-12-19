@@ -24,10 +24,10 @@ pub struct ActiveLyric {
     pub progress: f32,
 }
 
-const TEX_W: u32 = 1024;
-const TEX_H: u32 = 256;
+const TEX_W: u32 = 2048;
+const TEX_H: u32 = 384;
 /// 字幕の横幅の半分（NDC。1.0 で画面幅いっぱい）
-const SUBTITLE_WIDTH: f32 = 0.36;
+const SUBTITLE_WIDTH: f32 = 0.44;
 /// 字幕の下端の位置（画面の高さに対する割合）
 const SUBTITLE_BOTTOM: f32 = 0.05;
 
@@ -310,24 +310,29 @@ impl LyricWallRenderer {
     fn rasterize_lyric_rgba(&mut self, text: &str) -> Vec<u8> {
         let mut rgba = vec![0u8; (TEX_W * TEX_H * 4) as usize];
 
-        let char_len = text.chars().count();
-        let font_size = if char_len > 28 {
-            64.0
-        } else if char_len > 18 {
-            86.0
-        } else {
-            112.0
-        };
-        let line_height = font_size * 1.28;
-        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
-        buffer.set_size(
-            &mut self.font_system,
-            Some((TEX_W - 24) as f32),
-            Some((TEX_H - 16) as f32),
-        );
-
+        // 長い行は 2 行まで折り返し、それでも収まらなければ文字を小さくする
         let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
-        buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+        let mut font_size = 150.0f32;
+        let mut buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(font_size, font_size * 1.2),
+        );
+        buffer.set_size(&mut self.font_system, Some((TEX_W - 48) as f32), None);
+        loop {
+            buffer.set_metrics(
+                &mut self.font_system,
+                Metrics::new(font_size, font_size * 1.2),
+            );
+            buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+            buffer.shape_until_scroll(&mut self.font_system, false);
+            let runs = buffer.layout_runs().count() as f32;
+            if (runs <= 2.0 && runs * font_size * 1.2 <= (TEX_H - 16) as f32) || font_size <= 40.0 {
+                break;
+            }
+            font_size *= 0.88;
+        }
+        let line_height = font_size * 1.2;
+
         for line in &mut buffer.lines {
             line.set_align(Some(Align::Center));
         }
@@ -337,7 +342,7 @@ impl LyricWallRenderer {
         let num_runs = buffer.layout_runs().count().max(1) as f32;
         let total_h = num_runs * line_height;
         let y_offset = (((TEX_H as f32) - total_h) * 0.5).max(8.0) as i32;
-        let x_offset = 12i32;
+        let x_offset = 24i32;
 
         let white = Color::rgb(255, 255, 255);
         buffer.draw(

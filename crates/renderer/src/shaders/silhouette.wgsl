@@ -49,12 +49,16 @@ fn fs_sil(in: VertexOut) -> @location(0) vec4<f32> {
             let ring = smoothstep(0.97, 0.995, r) + 0.35 * smoothstep(0.80, 0.82, r) * (1.0 - smoothstep(0.82, 0.84, r));
             return vec4<f32>(base + acc * (grid * 0.10 * (1.0 - 0.5 * r) + ring * 0.9), 1.0);
         }
-        let depth = clamp(-in.world_pos.y / 60.0, 0.0, 1.0);
-        let a = atan2(in.world_pos.z, in.world_pos.x) * 24.0;
-        let da = abs(fract(a) - 0.5) / max(fwidth(a), 1e-4);
-        let lines = (1.0 - min(da, 1.0)) * (1.0 - depth);
-        let lip = 1.0 - smoothstep(0.0, 0.06, depth);
-        return vec4<f32>(base + acc * (lines * 0.25 + lip * 0.6), 1.0);
+        if (n.y < -0.5) {
+            // 底面: 浮遊盤の下から漏れる光の輪
+            let r = length(in.world_pos.xz) / radius;
+            let rings = 0.5 + 0.5 * cos(r * 40.0);
+            let glow = (1.0 - r) * 0.25 + rings * 0.08 * (1.0 - r) + smoothstep(0.9, 1.0, r) * 0.5;
+            return vec4<f32>(base + acc * glow, 1.0);
+        }
+        // 縁: 光る帯
+        let t = clamp(-in.world_pos.y / 2.5, 0.0, 1.0);
+        return vec4<f32>(base + acc * (0.55 + 0.35 * (1.0 - t)), 1.0);
     }
     let view_dir = normalize(u_sil.camera_pos.xyz - in.world_pos);
     let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 2.3);
