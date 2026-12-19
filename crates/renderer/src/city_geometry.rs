@@ -14,6 +14,20 @@ use glam::Vec3;
 pub const CITY_WORLD_EXTENT: f32 = 168.0;
 /// 中央ステージ広場のクリア半径（MMD 単位）。ビルや線路を置かず前景モデルの空間を確保する。
 pub const STAGE_CLEAR_RADIUS: f32 = 24.5;
+/// モデルが立つ高台の半径（MMD 単位）。高台の上面は y = 0 のまま（モデル・カメラ VMD の座標を変えない）。
+pub const PLATEAU_RADIUS: f32 = 27.0;
+/// 高台から見下ろす街の地面の深さ。街全体をこの分だけ下げる。
+pub const CITY_DROP: f32 = 14.0;
+/// モデル正面（MMD の -Z 側）でビルを低くする範囲の半径。カメラの前にビルが立たないようにする。
+pub const FRONT_LOW_RADIUS: f32 = 110.0;
+/// 正面側に置くビルの最大高さ（高台の縁より低い = 見下ろす街並み）。
+pub const FRONT_LOW_MAX_HEIGHT: f32 = CITY_DROP - 3.0;
+
+/// モデル正面の扇形（MMD の -Z 方向、左右約 ±55°）に入るか。
+pub fn in_front_sector(x: f32, z: f32) -> bool {
+    z < 6.0 && x.abs() < (-z + 6.0) * 1.45
+}
+
 /// 静的パーティクル（壁面・屋上・路面）の上限数。
 const MAX_STATIC_POINTS: usize = 18_000;
 /// 通りを行き来する歩行者・車のエージェント数。
@@ -140,8 +154,9 @@ impl ScanCityGeometry {
         let mut lyric_facades = Vec::new();
         let mut streets = Vec::new();
 
-        // 1. ステージ床面プレート + 同心円ステージ接地リング
+        // 1. 高台（ステージ床・接地リング・崖）。これ以降に作るものは街として CITY_DROP だけ下げる
         build_stage_floor_and_rings(&mut face_vertices, &mut segs);
+        let (city_face_start, city_seg_start) = (face_vertices.len(), segs.len());
 
         // 2. 不規則な街路格子（X=0 / Z=0 付近を中央キャニオン大通りとしてスナップ）
         let xs = build_street_axis(&mut rng);
@@ -375,7 +390,7 @@ impl ScanCityGeometry {
                         let closest_x = 0.0_f32.clamp(x0, x1);
                         let closest_z = 0.0_f32.clamp(z0, z1);
                         if (closest_x * closest_x + closest_z * closest_z).sqrt()
-                            < STAGE_CLEAR_RADIUS
+                            < PLATEAU_RADIUS + 2.0
                         {
                             continue;
                         }
@@ -397,6 +412,13 @@ impl ScanCityGeometry {
                             h *= 0.72;
                         }
                         h = h.clamp(4.0, 110.0);
+                        // モデルの正面側は低いビルだけ（高台から見下ろす街並み、カメラの前を塞がない）
+                        if radial < FRONT_LOW_RADIUS && in_front_sector(center[0], center[1]) {
+                            if radial < STAGE_CLEAR_RADIUS + 20.0 {
+                                continue;
+                            }
+                            h = h.min(FRONT_LOW_MAX_HEIGHT * rng.range(0.45, 1.0));
+                        }
 
                         blds.push(BldBox {
                             x0,
@@ -702,6 +724,29 @@ impl ScanCityGeometry {
             }
         }
 
+        // 街全体を高台の下へ下げる（高台の上面がその下を隠す）
+        let drop_l = CoordinateConverter::mmd_point_to_lucid(Vec3::new(0.0, -CITY_DROP, 0.0)).y;
+        for v in &mut face_vertices[city_face_start..] {
+            v.position[1] += drop_l;
+            if v.uv_meta[2] < 0.5 {
+                v.uv_meta[0] -= CITY_DROP;
+            }
+        }
+        for sg in &mut segs[city_seg_start..] {
+            sg.a[1] += drop_l;
+            sg.b[1] += drop_l;
+            sg.c[0] -= CITY_DROP;
+        }
+        for pt in &mut points {
+            pt.p[1] += drop_l;
+            if pt.p[3] < 1.5 {
+                pt.v[3] -= CITY_DROP;
+            }
+        }
+        for f in &mut lyric_facades {
+            f.center.y += drop_l;
+        }
+
         Self {
             seed,
             face_vertices,
@@ -741,7 +786,7 @@ impl ScanCityGeometry {
         let s0 = (hash01(self.seed ^ 0xC0DE, k) - 0.5) * 1.4 * CITY_WORLD_EXTENT;
         let head = s0 + dir * SPEED * (age as f32);
 
-        let (hw, y0, y1) = (1.24_f32, 0.24_f32, 2.50_f32);
+        let (hw, y0, y1) = (1.24_f32, 0.24 - CITY_DROP, 2.50 - CITY_DROP);
         for car in 0..CARS {
             let sa = head - dir * (car as f32 * (CAR_LEN + GAP));
             let sb = sa - dir * CAR_LEN;
@@ -758,7 +803,7 @@ impl ScanCityGeometry {
                     q,
                     0.1,
                     SEG_KIND_TRAIN,
-                    [y1, 1.0, 0.0, 0.9],
+                    [y1 + CITY_DROP, 1.0, 0.0, 0.9],
                 );
             };
 
@@ -894,26 +939,58 @@ fn rail_curve(ri: usize, s: f32, rp: [f32; 4]) -> [f32; 2] {
 }
 
 fn build_stage_floor_and_rings(faces: &mut Vec<CityVertex>, segs: &mut Vec<CitySeg>) {
+    let floor_v = |p: Vec3| CityVertex {
+        position: CoordinateConverter::mmd_point_to_lucid(p).to_array(),
+        normal: [0.0, 1.0, 0.0],
+        uv_meta: [p.x, p.z, MAT_STAGE_FLOOR, 0.0],
+    };
+    // 街の地面（高台の下）
     let ext = 340.0_f32;
-    let corners_mmd = [
-        Vec3::new(-ext, 0.0, -ext),
-        Vec3::new(ext, 0.0, -ext),
-        Vec3::new(ext, 0.0, ext),
-        Vec3::new(-ext, 0.0, ext),
-    ];
-    let v = corners_mmd.map(|p| {
-        let lp = CoordinateConverter::mmd_point_to_lucid(p);
-        CityVertex {
-            position: lp.to_array(),
-            normal: [0.0, 1.0, 0.0],
-            uv_meta: [p.x, p.z, MAT_STAGE_FLOOR, 0.0],
-        }
-    });
+    let y = -CITY_DROP;
+    let v = [
+        Vec3::new(-ext, y, -ext),
+        Vec3::new(ext, y, -ext),
+        Vec3::new(ext, y, ext),
+        Vec3::new(-ext, y, ext),
+    ]
+    .map(floor_v);
     faces.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+
+    // 高台の上面（円盤）と崖
+    let steps = 96u32;
+    let r = PLATEAU_RADIUS;
+    let rim = |i: u32, y: f32| {
+        let a = (i % steps) as f32 / steps as f32 * std::f32::consts::TAU;
+        Vec3::new(a.cos() * r, y, a.sin() * r)
+    };
+    for i in 0..steps {
+        faces.extend_from_slice(&[
+            floor_v(Vec3::ZERO),
+            floor_v(rim(i, 0.0)),
+            floor_v(rim(i + 1, 0.0)),
+        ]);
+        let (p0, p1) = (rim(i, 0.0), rim(i + 1, 0.0));
+        let n = CoordinateConverter::mmd_dir_to_lucid(((p0 + p1) * 0.5).normalize()).to_array();
+        let wall = |p: Vec3| CityVertex {
+            position: CoordinateConverter::mmd_point_to_lucid(p).to_array(),
+            normal: n,
+            uv_meta: [0.0, 0.5, MAT_BUILDING, 0.0],
+        };
+        let (q0, q1) = (rim(i, -CITY_DROP), rim(i + 1, -CITY_DROP));
+        faces.extend_from_slice(&[wall(p0), wall(p1), wall(q1), wall(p0), wall(q1), wall(q0)]);
+        // 高台の縁の発光ライン
+        push_seg_mmd(
+            segs,
+            [p0.x, 0.04, p0.z],
+            [p1.x, 0.04, p1.z],
+            0.0,
+            SEG_KIND_STAGE_RING,
+            [0.0, 0.0, 0.0, 0.85],
+        );
+    }
 
     // 中央ステージ接地リング（4.5, 9.5, 16.0, 23.0）
     let radii = [4.5_f32, 9.5, 16.0, 23.0];
-    let steps = 96u32;
     for (ri, &rad) in radii.iter().enumerate() {
         let ring_seed = 0.25 + (ri as f32) * 0.2;
         let accent = if ri == 0 { 1.0 } else { 0.0 };
