@@ -17,6 +17,8 @@ pub struct PhysicsConfig {
     pub damping: f32,
     /// 元の姿勢からずれてよい最大角（ラジアン）。めり込み・暴れを抑える
     pub max_angle: f32,
+    /// 体の剛体（脚・腰など）との衝突。スカートや髪が体を貫通しないように押し出す
+    pub collisions: bool,
 }
 
 impl Default for PhysicsConfig {
@@ -26,6 +28,7 @@ impl Default for PhysicsConfig {
             stiffness: 120.0,
             damping: 14.0,
             max_angle: 0.45,
+            collisions: true,
         }
     }
 }
@@ -91,6 +94,9 @@ pub struct Animator {
     morph_weights: Vec<f32>,
     last_morph_weights: Vec<f32>,
     springs: Vec<Option<Spring>>,
+    colliders: Vec<crate::collision::Body>,
+    collider_world: Vec<Mat4>,
+    dynamic_bodies: Vec<Option<crate::collision::Body>>,
     last_frame: Option<f64>,
     last_changed: bool,
     pub physics: PhysicsConfig,
@@ -144,7 +150,11 @@ impl Animator {
             }
         }
         let base_positions: Vec<Vec3> = model.vertices.iter().map(|v| v.position).collect();
+        let (colliders, dynamic_bodies) = crate::collision::build(model);
         Self {
+            collider_world: vec![Mat4::IDENTITY; colliders.len()],
+            colliders,
+            dynamic_bodies,
             rest: model.bones.iter().map(|b| b.position).collect(),
             model_bones: model.bones.clone(),
             bone_tracks,
@@ -463,10 +473,17 @@ impl Animator {
         }
     }
 
-    /// 物理ボーンを、FK の姿勢へ戻るバネとして動かす（衝突は扱わず、角度上限で破綻を防ぐ）。
+    /// 物理ボーンを、FK の姿勢へ戻るバネとして動かす。角度上限で破綻を防ぎ、
+    /// 体の剛体にめり込んだら根元を中心に回して押し出す。
     fn simulate(&mut self, dt: f32) {
         let order = self.order_pre.clone();
         let cfg = self.physics;
+        let collide = cfg.collisions && !self.colliders.is_empty();
+        if collide {
+            for (w, c) in self.collider_world.iter_mut().zip(&self.colliders) {
+                *w = self.state[c.bone].global * c.offset;
+            }
+        }
         for i in order {
             if self.physics_child[i] {
                 self.update_global(i);
@@ -506,6 +523,19 @@ impl Animator {
             } else {
                 spring.rot = target_rot;
                 spring.vel = Vec3::ZERO;
+            }
+            if collide && let Some(body) = &self.dynamic_bodies[i] {
+                let fixed = crate::collision::resolve(
+                    body,
+                    spring.rot,
+                    head,
+                    &self.colliders,
+                    &self.collider_world,
+                );
+                if fixed != spring.rot {
+                    spring.rot = fixed;
+                    spring.vel *= 0.5;
+                }
             }
             self.state[i].global = Mat4::from_rotation_translation(spring.rot, head);
         }

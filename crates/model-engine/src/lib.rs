@@ -2,6 +2,7 @@
 //!
 //! GPU に依存しない。描画側は [`pose::Animator::evaluate`] のスキニング行列と頂点位置だけを使う。
 
+mod collision;
 pub mod motion;
 pub mod pmx;
 pub mod pose;
