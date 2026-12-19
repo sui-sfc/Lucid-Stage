@@ -10,7 +10,7 @@ use camera_engine::{AutoCameraConfig, CameraEngine, TimelinePosition, generate_a
 use renderer::{
     OffscreenPngRenderer, SceneMode, StageRenderOptions, StageRenderer, frame_png_path,
 };
-use stage_score::{StageScore, load_lrc_file, load_or_analyze_score};
+use stage_score::{StageScore, decode_audio_file, load_lrc_file, load_or_analyze_score};
 use tracing::{error, info};
 use vmd_core::{
     ParseOptions, VmdCameraMotion, encode_vmd_camera_bytes, parse_vmd_camera_bytes,
@@ -23,6 +23,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::audio::AudioOut;
 use crate::diagnostics::{format_camera_report, log_vmd_summary};
 use crate::fixtures::test_a_fixed;
 use crate::model_track::{ModelArgs, ModelTrack};
@@ -85,16 +86,16 @@ pub fn run_viewer(cfg: ViewerLaunchConfig) -> Result<(), String> {
     } else if cfg.auto_camera {
         let kfs = generate_auto_camera(&score, AutoCameraConfig::default(), &engine);
         let bytes = encode_vmd_camera_bytes(&kfs);
-        let mut m = parse_vmd_camera_bytes(&bytes, ParseOptions::default())
-            .map_err(|e| e.to_string())?;
+        let mut m =
+            parse_vmd_camera_bytes(&bytes, ParseOptions::default()).map_err(|e| e.to_string())?;
         m.source_name = Some(format!("auto-camera ({})", score.title));
         log_vmd_summary(&m);
         m
     } else {
         info!("No VMD specified; loading built-in Test A (fixed camera) fixture");
         let bytes = encode_vmd_camera_bytes(&test_a_fixed());
-        let mut m = parse_vmd_camera_bytes(&bytes, ParseOptions::default())
-            .map_err(|e| e.to_string())?;
+        let mut m =
+            parse_vmd_camera_bytes(&bytes, ParseOptions::default()).map_err(|e| e.to_string())?;
         m.source_name = Some("built-in: Test A (fixed)".to_string());
         log_vmd_summary(&m);
         m
@@ -115,6 +116,9 @@ pub fn run_viewer(cfg: ViewerLaunchConfig) -> Result<(), String> {
         cfg.lrc,
     );
     app.model = model;
+    if let Some(p) = &app.audio_path.clone() {
+        app.load_audio(p);
+    }
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("event loop error: {e}"))
@@ -147,6 +151,8 @@ struct ViewerApp {
     modifiers: ModifiersState,
     last_error: Option<String>,
     model: Option<ModelTrack>,
+    /// 曲の再生（あれば映像の時計として使う）
+    audio: Option<AudioOut>,
 }
 
 impl ViewerApp {
@@ -175,6 +181,32 @@ impl ViewerApp {
             modifiers: ModifiersState::empty(),
             last_error: None,
             model: None,
+            audio: None,
+        }
+    }
+
+    /// 曲を読み込んで再生できるようにする（失敗しても映像だけで続ける）。
+    fn load_audio(&mut self, path: &Path) {
+        self.audio = None;
+        let out = decode_audio_file(path)
+            .map_err(|e| e.to_string())
+            .and_then(|d| AudioOut::new(d.samples, usize::from(d.channels), d.sample_rate));
+        match out {
+            Ok(a) => {
+                info!("Audio playback ready: {}", path.display());
+                self.audio = Some(a);
+                self.sync_audio();
+            }
+            Err(e) => error!("Audio playback unavailable ({}): {e}", path.display()),
+        }
+    }
+
+    /// 再生／停止・シークを音声に反映する。
+    fn sync_audio(&self) {
+        if let Some(a) = &self.audio {
+            a.set_playing(false);
+            a.seek(f64::from(self.current_frame) / 30.0);
+            a.set_playing(self.playing);
         }
     }
 
@@ -214,9 +246,14 @@ impl ViewerApp {
             }
             "mp3" | "flac" | "wav" | "ogg" | "m4a" => {
                 self.audio_path = Some(path.to_path_buf());
+                self.load_audio(path);
                 match load_or_analyze_score(path, self.lrc_path.as_deref(), &self.cache_dir) {
                     Ok((sc, hit)) => {
-                        info!(cache_hit = hit, "Loaded audio score from {}", path.display());
+                        info!(
+                            cache_hit = hit,
+                            "Loaded audio score from {}",
+                            path.display()
+                        );
                         self.score = sc;
                         self.last_error = None;
                     }
@@ -249,8 +286,16 @@ impl ViewerApp {
             SceneMode::ScanCity => self.render_options.theme.label(),
             SceneMode::DebugVerification => "DebugP0",
         };
-        let lyr_str = if self.render_options.lyrics_enabled { "ON" } else { "OFF" };
-        let sil_str = if self.render_options.silhouette_enabled { "ON" } else { "OFF" };
+        let lyr_str = if self.render_options.lyrics_enabled {
+            "ON"
+        } else {
+            "OFF"
+        };
+        let sil_str = if self.render_options.silhouette_enabled {
+            "ON"
+        } else {
+            "OFF"
+        };
 
         let title = if let Some(err) = &self.last_error {
             format!("Lucid Stage | ERROR: {err}")
@@ -290,7 +335,11 @@ impl ViewerApp {
                 renderer::OFFSCREEN_COLOR_FORMAT,
                 offscreen.stage_mut(),
             );
-            m.update(&gpu.queue, offscreen.stage_mut(), f64::from(self.current_frame));
+            m.update(
+                &gpu.queue,
+                offscreen.stage_mut(),
+                f64::from(self.current_frame),
+            );
         }
         match offscreen.render_stage_to_png(&cam, &cue, self.render_options, &out_path) {
             Ok(()) => info!("Saved PNG: {}", out_path.display()),
@@ -329,10 +378,15 @@ impl ViewerApp {
             let elapsed = self.play_anchor_time.elapsed().as_secs_f64();
             let pos = TimelinePosition::from_seconds(elapsed, 30, 1);
             let max_frame = self.max_timeline_frame();
-            let next = self.play_anchor_frame.saturating_add(pos.frame as u32);
+            // 曲があれば再生位置そのものを時計にする（映像と音がずれない）
+            let next = match &self.audio {
+                Some(a) => (a.seconds() * 30.0) as u32,
+                None => self.play_anchor_frame.saturating_add(pos.frame as u32),
+            };
             if next > max_frame && max_frame > 0 {
                 self.current_frame = max_frame;
                 self.playing = false;
+                self.sync_audio();
             } else {
                 self.current_frame = next;
             }
@@ -481,16 +535,16 @@ impl ApplicationHandler for ViewerApp {
                     gpu.config.width = new_size.width;
                     gpu.config.height = new_size.height;
                     gpu.surface.configure(&gpu.device, &gpu.config);
-                    gpu.stage.resize(&gpu.device, new_size.width, new_size.height);
+                    gpu.stage
+                        .resize(&gpu.device, new_size.width, new_size.height);
                 }
             }
             WindowEvent::DroppedFile(path) => {
                 self.handle_dropped_file(&path);
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed =>
-            {
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let step = if self.modifiers.shift_key() { 10 } else { 1 };
+                let before = (self.playing, self.current_frame);
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::Space) => {
                         self.playing = !self.playing;
@@ -555,6 +609,9 @@ impl ApplicationHandler for ViewerApp {
                     }
                     PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
                     _ => {}
+                }
+                if before != (self.playing, self.current_frame) {
+                    self.sync_audio();
                 }
             }
             WindowEvent::RedrawRequested => {

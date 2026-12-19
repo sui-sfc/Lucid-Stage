@@ -14,6 +14,7 @@
 //! `view` / `render` / `export-mp4` は `--pmx <model.pmx> --motion <dance.vmd>` で
 //! PMX モデルを SCAN CITY の中央に立たせる（無指定ならシルエット or 背景のみ）。
 
+mod audio;
 mod diagnostics;
 mod fixtures;
 mod gui;

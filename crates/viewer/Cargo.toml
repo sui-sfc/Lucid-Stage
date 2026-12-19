@@ -11,6 +11,7 @@ camera-engine = { path = "../camera-engine" }
 model-engine = { path = "../model-engine" }
 stage-score = { path = "../stage-score" }
 renderer = { path = "../renderer" }
+cpal = "0.18"
 glam.workspace = true
 pollster.workspace = true
 tracing.workspace = true
