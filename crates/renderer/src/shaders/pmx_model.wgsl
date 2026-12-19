@@ -1,4 +1,20 @@
-// PMX モデル: GPU スキニング + MMD 風トゥーン + 輪郭線 + 床への影 + 床の反射。
+// PMX モデル: GPU スキニング + MMD 風トゥーン + 輪郭線 + 床への影。
+// SCAN CITY の HDR 合成の後、深度テスト付きオーバーレイとして最終ターゲットへ直接描く
+// （背景の明度上限・ブルームの影響を受けず、モデルが埋もれない）。
+struct Globals {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    // 光が来る方向 (単位ベクトル)
+    light_dir: vec4<f32>,
+    // 縁の光の色 (テーマのアクセント色)
+    accent_color: vec4<f32>,
+    // x=モデルの明るさ y=縁の光 z=影の濃さ w=演出の強さ (0..1)
+    model_params: vec4<f32>,
+    // x,y=解像度 z=出力が sRGB なら 1 (表示空間の色をリニアへ戻す) w=これより下は消える高さ
+    screen: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> bones: array<mat4x4<f32>>;
 
 struct Material {
@@ -55,16 +71,12 @@ fn vs_main(v: VIn) -> VOut {
     return o;
 }
 
-// 床 (y=0) に映った鏡像
-@vertex
-fn vs_mirror(v: VIn) -> VOut {
-    let s = skin(v);
-    var o: VOut;
-    o.world = vec3<f32>(s[0].x, -s[0].y, s[0].z);
-    o.normal = vec3<f32>(s[1].x, -s[1].y, s[1].z);
-    o.uv = v.uv;
-    o.clip = g.view_proj * vec4<f32>(o.world, 1.0);
-    return o;
+// MMD と同じ表示空間（ガンマ）で計算した色を出力形式に合わせる
+fn encode_out(c: vec4<f32>) -> vec4<f32> {
+    if (g.screen.z > 0.5) {
+        return vec4<f32>(pow(max(c.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)), c.a);
+    }
+    return c;
 }
 
 fn shade(i: VOut) -> vec4<f32> {
@@ -101,28 +113,30 @@ fn shade(i: VOut) -> vec4<f32> {
     // ステージ照明: 明るさ調整と、背景のネオンに馴染ませる縁の光
     color *= g.model_params.x;
     let rim = pow(1.0 - max(dot(n, view), 0.0), 3.0) * g.model_params.y;
-    color += g.accent_color.rgb * rim * (0.6 + 0.4 * g.params.y);
+    color += g.accent_color.rgb * rim * (0.6 + 0.4 * g.model_params.w);
     return vec4<f32>(color, alpha);
+}
+
+// 曲の終わり: 足元から光になって消える。消失ラインの近くは光る (0..1)
+fn vanish_glow(world: vec3<f32>) -> f32 {
+    let cell = floor(world * 1.5);
+    let n = fract(sin(dot(cell, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+    let d = world.y - (g.screen.w + n * 1.6);
+    if (d < 0.0) {
+        discard;
+    }
+    return 1.0 - smoothstep(0.0, 1.4, d);
 }
 
 @fragment
 fn fs_main(i: VOut) -> @location(0) vec4<f32> {
-    let c = shade(i);
+    let glow = vanish_glow(i.world);
+    var c = shade(i);
     if (c.a < 0.004) {
         discard;
     }
-    return c;
-}
-
-@fragment
-fn fs_mirror(i: VOut) -> @location(0) vec4<f32> {
-    let c = shade(i);
-    if (c.a < 0.004) {
-        discard;
-    }
-    // 床から離れるほど薄く
-    let fade = exp(i.world.y * 0.08);
-    return vec4<f32>(c.rgb * g.model_params.w * fade, c.a);
+    c = vec4<f32>(c.rgb + (g.accent_color.rgb * 1.2 + vec3<f32>(0.6)) * glow, max(c.a, glow));
+    return encode_out(c);
 }
 
 // 輪郭線: 法線方向へ画面上で一定の太さだけ押し出し、裏面だけ描く
@@ -146,6 +160,7 @@ fn vs_edge(v: VIn) -> VOut {
 
 @fragment
 fn fs_edge(i: VOut) -> @location(0) vec4<f32> {
+    let glow = vanish_glow(i.world);
     var a = mat.edge_color.a * mat.diffuse.a;
     if (mat.misc.y > 0.5) {
         a *= textureSample(tex, samp, i.uv).a;
@@ -153,7 +168,7 @@ fn fs_edge(i: VOut) -> @location(0) vec4<f32> {
     if (a < 0.1) {
         discard;
     }
-    return vec4<f32>(mat.edge_color.rgb * g.model_params.x, a);
+    return encode_out(vec4<f32>(mat.edge_color.rgb * g.model_params.x + g.accent_color.rgb * glow, a));
 }
 
 // 床への影: 光の方向へ y=0 に押しつぶす (ステンシルで重なりを 1 回だけ塗る)

@@ -6,14 +6,42 @@
 //! を満たした `CameraKeyframe` 列を生成する。
 
 use glam::Vec3;
-use stage_score::{Section, SectionKind, StageScore};
-use vmd_core::{
-    CameraKeyframe, ParseOptions, encode_vmd_camera_bytes, parse_vmd_camera_bytes,
-};
+use vmd_core::{CameraKeyframe, ParseOptions, encode_vmd_camera_bytes, parse_vmd_camera_bytes};
 
 use crate::CameraEngine;
 use crate::coordinate::CoordinateConverter;
 use crate::projection::project_world_to_screen;
+
+/// カメラ生成に必要な楽曲構造だけを持つ最小スコア（解析エンジン非依存）。
+#[derive(Debug, Clone, Default)]
+pub struct CameraScore {
+    pub duration: f64,
+    /// ビート時刻 (秒, 昇順)。
+    pub beats: Vec<f64>,
+    pub sections: Vec<Section>,
+    /// 歌詞表示区間 `(start, end)` 秒。
+    pub lyric_spans: Vec<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionKind {
+    Intro,
+    Verse,
+    Build,
+    Chorus,
+    Bridge,
+    Break,
+    Outro,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Section {
+    pub start: f64,
+    pub end: f64,
+    pub kind: SectionKind,
+    pub energy: f32,
+    pub is_final_chorus: bool,
+}
 
 /// 自動カメラ用のなめらかな S 字イーズイン・アウト補間 (24 bytes)。
 pub const SMOOTH_CAMERA_INTERPOLATION: [u8; 24] = [
@@ -43,8 +71,8 @@ impl Default for AutoCameraConfig {
     fn default() -> Self {
         Self {
             performer_anchor_y: 10.5,
-            lyric_max_angular_speed: 0.24,
-            lyric_max_linear_speed: 4.5,
+            lyric_max_angular_speed: 0.6,
+            lyric_max_linear_speed: 40.0,
             width: 1920,
             height: 1080,
         }
@@ -76,7 +104,7 @@ pub struct RoundtripReport {
 
 /// `StageScore` のセクション構造・ビート・歌詞区間からカメラキーフレーム列を自動生成する。
 pub fn generate_auto_camera(
-    score: &StageScore,
+    score: &CameraScore,
     config: AutoCameraConfig,
     engine: &CameraEngine,
 ) -> Vec<CameraKeyframe> {
@@ -94,9 +122,7 @@ pub fn generate_auto_camera(
             end: duration,
             kind: SectionKind::Verse,
             energy: 0.5,
-            confidence: 0.8,
             is_final_chorus: false,
-            budget_cap: 0.5,
         }]
     } else {
         score.sections.clone()
@@ -146,15 +172,8 @@ pub fn generate_auto_camera(
             }
 
             // 中央セーフゾーン制約: モデル足元 (0,0,0)〜頭部 (0,17,0) が画面外に出ないよう補正
-            let (safe_target_mmd, safe_dist, safe_fov) = enforce_model_framing(
-                target_mmd,
-                yaw,
-                pitch,
-                dist,
-                fov,
-                config,
-                engine,
-            );
+            let (safe_target_mmd, safe_dist, safe_fov) =
+                enforce_model_framing(target_mmd, yaw, pitch, dist, fov, config, engine);
 
             let kf = build_keyframe_from_orbit(
                 &engine.converter,
@@ -289,9 +308,8 @@ pub fn verify_vmd_roundtrip(
             .evaluate_frame(&re_motion, orig.frame_number, width, height)
             .ok_or_else(|| "re-evaluation failed".to_string())?;
 
-        max_position_err = max_position_err.max(
-            (eval_rt.state.camera_position - eval_again.state.camera_position).length(),
-        );
+        max_position_err = max_position_err
+            .max((eval_rt.state.camera_position - eval_again.state.camera_position).length());
         max_forward_err =
             max_forward_err.max((eval_rt.state.forward - eval_again.state.forward).length());
         max_up_err = max_up_err.max((eval_rt.state.up - eval_again.state.up).length());
@@ -317,6 +335,37 @@ pub fn verify_vmd_roundtrip(
 }
 
 /// セクション種別ごとのカメラワーク型（仕様書 6 節）。
+/// カットの種類。同じ構図が続かないよう、セクションごとに順番に使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shot {
+    /// 引きの俯瞰: ミクは小さく、高台の下に広がる街と遠景を見せる
+    Wide,
+    /// 高い位置から見下ろすクレーン
+    Crane,
+    /// 全身〜膝上
+    Medium,
+    /// 顔のアップ
+    Close,
+    /// あおり: 下から見上げて背後の高層群を入れる
+    Low,
+    /// 背後から: ミク越しに正面の低い街並みと遠景を見せる
+    Behind,
+}
+
+fn pick_shot(sec: &Section, sec_idx: usize, step: usize) -> Shot {
+    use Shot::*;
+    let seq: &[Shot] = match sec.kind {
+        SectionKind::Intro => &[Wide, Crane, Medium],
+        SectionKind::Verse => &[Medium, Close, Low, Behind],
+        SectionKind::Build => &[Low, Medium, Crane],
+        SectionKind::Chorus if sec.is_final_chorus => &[Wide, Behind, Close, Crane, Low],
+        SectionKind::Chorus => &[Crane, Medium, Behind, Wide],
+        SectionKind::Break | SectionKind::Bridge => &[Behind, Wide, Crane],
+        SectionKind::Outro => &[Medium, Wide, Crane],
+    };
+    seq[(sec_idx * 2 + step) % seq.len()]
+}
+
 fn archetype_pose(
     sec: &Section,
     sec_idx: usize,
@@ -324,57 +373,18 @@ fn archetype_pose(
     anchor_y: f32,
 ) -> (Vec3, f32, f32, f32, u32) {
     let dir = if sec_idx % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
-    match sec.kind {
-        SectionKind::Intro => {
-            // ゆっくり引いて全体を見せる
-            let dist = 38.0 + 10.0 * frac;
-            let yaw = -0.15 + 0.25 * frac;
-            let pitch = 0.06;
-            (Vec3::new(0.0, anchor_y + 1.0, 0.0), yaw, pitch, dist, 32)
-        }
-        SectionKind::Verse => {
-            // Aメロ: ゆっくり寄る
-            let dist = 48.0 - 12.0 * frac;
-            let yaw = dir * (-0.18 + 0.24 * frac);
-            let pitch = 0.04 + 0.03 * frac;
-            (Vec3::new(dir * 1.2 * (1.0 - frac), anchor_y, 0.0), yaw, pitch, dist, 30)
-        }
-        SectionKind::Build => {
-            // Bメロ: 期待感を高める緩やかな上昇寄り
-            let dist = 38.0 - 5.0 * frac;
-            let yaw = dir * (0.12 - 0.16 * frac);
-            let pitch = 0.08 + 0.05 * frac;
-            (Vec3::new(0.0, anchor_y + 0.5 * frac, 0.0), yaw, pitch, dist, 32)
-        }
-        SectionKind::Chorus if sec.is_final_chorus => {
-            // ラスサビ: 大きく回り込む
-            let dist = 54.0 - 6.0 * (frac * std::f32::consts::PI).sin();
-            let yaw = dir * (-0.75 + 1.50 * frac);
-            let pitch = 0.14 - 0.06 * (frac * std::f32::consts::PI).sin();
-            (Vec3::new(0.0, anchor_y + 0.6, 0.0), yaw, pitch, dist, 36)
-        }
-        SectionKind::Chorus => {
-            // サビ: 引いて回る
-            let dist = 42.0 + 10.0 * frac;
-            let yaw = dir * (-0.42 + 0.84 * frac);
-            let pitch = 0.10;
-            (Vec3::new(0.0, anchor_y + 0.4, 0.0), yaw, pitch, dist, 34)
-        }
-        SectionKind::Break | SectionKind::Bridge => {
-            // 間奏: 都市を横切る（左右トラバース）
-            let x = dir * (-5.5 + 11.0 * frac);
-            let dist = 50.0;
-            let yaw = dir * (-0.30 + 0.60 * frac);
-            let pitch = 0.12;
-            (Vec3::new(x, anchor_y + 1.2, 0.0), yaw, pitch, dist, 34)
-        }
-        SectionKind::Outro => {
-            // アウトロ: 静かに引いて余韻を残す
-            let dist = 42.0 + 16.0 * frac;
-            let yaw = dir * 0.12 * (1.0 - frac);
-            let pitch = 0.08 + 0.04 * frac;
-            (Vec3::new(0.0, anchor_y + 1.0, 0.0), yaw, pitch, dist, 32)
-        }
+    let step = (frac * 4.0).round() as usize;
+    // セクションごとに回り込む向き・量を変える
+    let yaw0 = dir * (0.25 + 0.18 * (sec_idx % 3) as f32);
+    let e = sec.energy.clamp(0.0, 1.0);
+    let at = |dy: f32| Vec3::new(0.0, anchor_y + dy, 0.0);
+    match pick_shot(sec, sec_idx, step) {
+        Shot::Wide => (at(0.0), yaw0, 0.26, 130.0 + 30.0 * e, 40),
+        Shot::Crane => (at(-2.0), -yaw0 * 1.6, 0.62, 70.0 + 15.0 * e, 38),
+        Shot::Medium => (at(0.0), yaw0 * 0.7, 0.06, 44.0, 32),
+        Shot::Close => (at(4.0), yaw0 * 0.4, 0.04, 20.0, 26),
+        Shot::Low => (at(4.0), -yaw0, -0.16, 32.0, 40),
+        Shot::Behind => (at(2.0), std::f32::consts::PI + yaw0 * 1.4, 0.18, 40.0, 42),
     }
 }
 
@@ -417,7 +427,7 @@ fn enforce_model_framing(
 ) -> (Vec3, f32, u32) {
     let w = config.width as f32;
     let h = config.height as f32;
-    let feet = CoordinateConverter::mmd_point_to_lucid(Vec3::new(0.0, 0.0, 0.0));
+    let chest = CoordinateConverter::mmd_point_to_lucid(Vec3::new(0.0, 11.0, 0.0));
     let head = CoordinateConverter::mmd_point_to_lucid(Vec3::new(0.0, 17.0, 0.0));
 
     for _ in 0..8 {
@@ -433,16 +443,15 @@ fn enforce_model_framing(
         let state = engine.converter.to_lucid_camera(&raw);
         let vp = engine.projection.build(&state, config.width, config.height) * state.view_matrix();
 
-        let p_feet = project_world_to_screen(vp, feet, config.width, config.height);
+        let p_chest = project_world_to_screen(vp, chest, config.width, config.height);
         let p_head = project_world_to_screen(vp, head, config.width, config.height);
 
-        let inside = match (p_feet, p_head) {
-            (Some(pf), Some(ph)) => {
-                let x_ok = pf.x >= w * 0.15
-                    && pf.x <= w * 0.85
-                    && ph.x >= w * 0.15
-                    && ph.x <= w * 0.85;
-                let y_ok = ph.y >= h * 0.12 && pf.y <= h * 0.94;
+        // 頭と胸は必ず画面内 (足元は寄りのカットでは切れてよい)
+        let inside = match (p_chest, p_head) {
+            (Some(pc), Some(ph)) => {
+                let x_ok =
+                    pc.x >= w * 0.15 && pc.x <= w * 0.85 && ph.x >= w * 0.15 && ph.x <= w * 0.85;
+                let y_ok = ph.y >= h * 0.08 && pc.y <= h * 0.94;
                 x_ok && y_ok
             }
             _ => false,
@@ -453,39 +462,39 @@ fn enforce_model_framing(
         // 画面外にはみ出す場合は注視点をモデル中心側へ戻しつつ距離を引く
         target_mmd.x *= 0.65;
         target_mmd.y = target_mmd.y * 0.6 + config.performer_anchor_y * 0.4;
-        dist = (dist + 6.0).min(80.0);
+        dist = (dist + 6.0).min(180.0);
     }
 
     (target_mmd, dist, fov)
 }
 
-fn snap_to_nearest_beat(score: &StageScore, t: f64, min_t: f64, max_t: f64) -> f64 {
+fn snap_to_nearest_beat(score: &CameraScore, t: f64, min_t: f64, max_t: f64) -> f64 {
     if score.beats.is_empty() {
         return t.clamp(min_t, max_t);
     }
-    let idx = score.beats.partition_point(|b| b.t < t);
+    let idx = score.beats.partition_point(|&b| b < t);
     let mut best = t;
     let mut best_dist = 0.45_f64;
     for cand in [idx.saturating_sub(1), idx] {
-        if let Some(b) = score.beats.get(cand)
-            && b.t >= min_t
-            && b.t <= max_t
+        if let Some(&b) = score.beats.get(cand)
+            && b >= min_t
+            && b <= max_t
         {
-            let d = (b.t - t).abs();
+            let d = (b - t).abs();
             if d < best_dist {
                 best_dist = d;
-                best = b.t;
+                best = b;
             }
         }
     }
     best
 }
 
-fn has_active_lyric_in_span(score: &StageScore, start: f64, end: f64) -> bool {
+fn has_active_lyric_in_span(score: &CameraScore, start: f64, end: f64) -> bool {
     score
-        .lyrics
+        .lyric_spans
         .iter()
-        .any(|l| l.end >= start && l.start <= end)
+        .any(|&(s, e)| e >= start && s <= end)
 }
 
 fn clamp_delta(prev: f32, target: f32, max_step: f32) -> f32 {
@@ -496,85 +505,26 @@ fn clamp_delta(prev: f32, target: f32, max_step: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stage_score::{AudioEnvelope, Beat, LyricLine, STAGE_SCORE_VERSION};
 
-    fn sample_score() -> StageScore {
-        let mut beats = Vec::new();
-        for i in 0..120 {
-            beats.push(Beat {
-                t: (i as f64) * 0.5,
-                strength: if i % 4 == 0 { 0.9 } else { 0.5 },
-                downbeat: i % 4 == 0,
-            });
-        }
-        StageScore {
-            version: STAGE_SCORE_VERSION,
-            title: "AutoCam Test".to_string(),
+    fn sample_score() -> CameraScore {
+        let sec = |start, end, kind, energy, is_final_chorus| Section {
+            start,
+            end,
+            kind,
+            energy,
+            is_final_chorus,
+        };
+        CameraScore {
             duration: 60.0,
-            bpm: 120.0,
-            beats,
+            beats: (0..120).map(|i| i as f64 * 0.5).collect(),
             sections: vec![
-                Section {
-                    start: 0.0,
-                    end: 10.0,
-                    kind: SectionKind::Intro,
-                    energy: 0.25,
-                    confidence: 0.9,
-                    is_final_chorus: false,
-                    budget_cap: 0.34,
-                },
-                Section {
-                    start: 10.0,
-                    end: 24.0,
-                    kind: SectionKind::Verse,
-                    energy: 0.45,
-                    confidence: 0.9,
-                    is_final_chorus: false,
-                    budget_cap: 0.48,
-                },
-                Section {
-                    start: 24.0,
-                    end: 36.0,
-                    kind: SectionKind::Chorus,
-                    energy: 0.82,
-                    confidence: 0.95,
-                    is_final_chorus: false,
-                    budget_cap: 0.78,
-                },
-                Section {
-                    start: 36.0,
-                    end: 46.0,
-                    kind: SectionKind::Break,
-                    energy: 0.22,
-                    confidence: 0.85,
-                    is_final_chorus: false,
-                    budget_cap: 0.28,
-                },
-                Section {
-                    start: 46.0,
-                    end: 60.0,
-                    kind: SectionKind::Chorus,
-                    energy: 0.98,
-                    confidence: 0.98,
-                    is_final_chorus: true,
-                    budget_cap: 1.0,
-                },
+                sec(0.0, 10.0, SectionKind::Intro, 0.25, false),
+                sec(10.0, 24.0, SectionKind::Verse, 0.45, false),
+                sec(24.0, 36.0, SectionKind::Chorus, 0.82, false),
+                sec(36.0, 46.0, SectionKind::Break, 0.22, false),
+                sec(46.0, 60.0, SectionKind::Chorus, 0.98, true),
             ],
-            envelope: AudioEnvelope {
-                fps: 10.0,
-                energy: vec![128; 601],
-                low: vec![128; 601],
-                mid: vec![128; 601],
-                high: vec![128; 601],
-                onset: vec![64; 601],
-            },
-            lyrics: vec![LyricLine {
-                start: 12.0,
-                end: 18.0,
-                text: "Hand in Hand".to_string(),
-                words: vec![],
-                confidence: 0.95,
-            }],
+            lyric_spans: vec![(12.0, 18.0)],
         }
     }
 
@@ -585,7 +535,11 @@ mod tests {
         let config = AutoCameraConfig::default();
 
         let mut kfs = generate_auto_camera(&score, config, &engine);
-        assert!(kfs.len() >= 6, "expected multiple section keyframes, got {}", kfs.len());
+        assert!(
+            kfs.len() >= 6,
+            "expected multiple section keyframes, got {}",
+            kfs.len()
+        );
 
         // 最小限の手動調整テスト
         let orig_fov = kfs[1].view_angle;
@@ -613,11 +567,7 @@ mod tests {
             "fwd err={}",
             report.max_forward_err
         );
-        assert!(
-            report.max_up_err < 1e-4,
-            "up err={}",
-            report.max_up_err
-        );
+        assert!(report.max_up_err < 1e-4, "up err={}", report.max_up_err);
         assert!(
             report.max_screen_px_err < 0.05,
             "px err={}",

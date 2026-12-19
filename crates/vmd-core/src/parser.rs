@@ -4,9 +4,7 @@ use std::path::Path;
 use tracing::{debug, info, warn};
 
 use crate::error::{CameraChannel, VmdError};
-use crate::{
-    CameraKeyframe, DuplicateFramePolicy, VmdCameraMotion, VmdHeaderInfo, VmdWarning,
-};
+use crate::{CameraKeyframe, DuplicateFramePolicy, VmdCameraMotion, VmdHeaderInfo, VmdWarning};
 
 /// VMD 0002 形式のヘッダー識別子。
 pub const VMD_HEADER_0002: &[u8] = b"Vocaloid Motion Data 0002";
@@ -53,13 +51,14 @@ impl<'a> BinaryCursor<'a> {
     }
 
     fn read_bytes(&mut self, len: usize, section: &'static str) -> Result<&'a [u8], VmdError> {
-        let end = self.offset.checked_add(len).ok_or_else(|| {
-            VmdError::CorruptedSection {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| VmdError::CorruptedSection {
                 section,
                 offset: self.offset,
                 reason: format!("offset overflow while reading {len} bytes"),
-            }
-        })?;
+            })?;
         if end > self.data.len() {
             return Err(VmdError::CorruptedSection {
                 section,
@@ -209,14 +208,13 @@ pub fn parse_vmd_camera_bytes(
         return Err(VmdError::NoCameraData);
     }
 
-    let required_camera_bytes =
-        (camera_count as usize)
-            .checked_mul(CAMERA_FRAME_SIZE)
-            .ok_or_else(|| VmdError::CorruptedSection {
-                section: "camera_frames",
-                offset: cursor.offset,
-                reason: format!("camera count {camera_count} overflows size calculation"),
-            })?;
+    let required_camera_bytes = (camera_count as usize)
+        .checked_mul(CAMERA_FRAME_SIZE)
+        .ok_or_else(|| VmdError::CorruptedSection {
+            section: "camera_frames",
+            offset: cursor.offset,
+            reason: format!("camera count {camera_count} overflows size calculation"),
+        })?;
     if required_camera_bytes > cursor.remaining() {
         return Err(VmdError::CorruptedSection {
             section: "camera_frames",

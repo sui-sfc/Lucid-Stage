@@ -215,12 +215,6 @@ pub fn write_stage_demo(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         "test_song.lrc",
         "[00:08.00]光の街に 立つ\n[00:12.00]まだ見ぬ 明日へ\n[00:16.00]響け この声よ\n[00:20.00]世界に 届け\n[00:32.00]もう一度 歌おう\n[00:38.00]Lucid Stage\n[00:44.00]\n".as_bytes().to_vec(),
     )?;
-    put(
-        "demo.toml",
-        "[song]\naudio = \"test_song.wav\"\nlrc = \"test_song.lrc\"\n\n[model]\npmx = \"test_figure.pmx\"\nmotion = [\"test_dance.vmd\"]\n\n[camera]\nauto = true\n\n[look]\ntheme = \"miku\"\n\n[lyrics]\nmode = \"on\"\n\n[export]\nout = \"output/demo.mp4\"\n"
-            .as_bytes()
-            .to_vec(),
-    )?;
     Ok(out)
 }
 

@@ -11,13 +11,12 @@ use glam::Mat4;
 use vmd_core::VmdCameraMotion;
 
 pub use auto_camera::{
-    AutoCameraConfig, KeyframeAdjustment, RoundtripReport, SMOOTH_CAMERA_INTERPOLATION,
+    AutoCameraConfig, CameraScore, KeyframeAdjustment, RoundtripReport,
+    SMOOTH_CAMERA_INTERPOLATION, Section as CameraSection, SectionKind as CameraSectionKind,
     apply_manual_adjustments, generate_auto_camera, verify_vmd_roundtrip,
 };
 pub use bezier::eval_mmd_bezier;
-pub use coordinate::{
-    CameraState, CoordinateConverter, MmdCameraConvention, MmdRestoredCamera,
-};
+pub use coordinate::{CameraState, CoordinateConverter, MmdCameraConvention, MmdRestoredCamera};
 pub use evaluator::{
     EvaluatorConfig, MmdCameraParams, RotationInterpolationMode, evaluate_integer_frame_raw,
     evaluate_timeline_raw, evaluate_vmd_frame_raw,

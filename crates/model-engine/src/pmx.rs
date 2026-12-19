@@ -197,11 +197,26 @@ pub enum RigidMode {
     PhysicsWithBone,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RigidShape {
+    Sphere,
+    Box,
+    Capsule,
+}
+
 #[derive(Debug, Clone)]
 pub struct RigidBody {
     pub name: String,
     pub bone: i32,
     pub group: u8,
+    /// 衝突するグループのビット（bit が 1 のグループとだけ当たる）
+    pub mask: u16,
+    pub shape: RigidShape,
+    /// 球: x=半径 / 箱: 半分の大きさ / カプセル: x=半径 y=円柱部の高さ
+    pub size: Vec3,
+    /// モデル空間（MMD 座標）での位置と回転（オイラー角, ラジアン）
+    pub position: Vec3,
+    pub rotation: Vec3,
     pub mode: RigidMode,
 }
 
@@ -619,9 +634,17 @@ pub fn parse_pmx(data: &[u8]) -> Result<PmxModel, ModelError> {
             r.text(&g, "rigid")?;
             let bone = r.index(bi, "rigid")?;
             let group = r.u8("rigid")?;
-            r.u16("rigid")?;
-            r.u8("rigid")?;
-            r.bytes(4 * 9 + 4 * 5, "rigid")?;
+            let mask = r.u16("rigid")?;
+            let shape = match r.u8("rigid")? {
+                0 => RigidShape::Sphere,
+                1 => RigidShape::Box,
+                _ => RigidShape::Capsule,
+            };
+            let size = Vec3::from(r.vec3("rigid")?);
+            let position = Vec3::from(r.vec3("rigid")?);
+            let rotation = Vec3::from(r.vec3("rigid")?);
+            // 質量・減衰・反発・摩擦は使わない
+            r.bytes(4 * 5, "rigid")?;
             let mode = match r.u8("rigid")? {
                 0 => RigidMode::FollowBone,
                 1 => RigidMode::Physics,
@@ -631,6 +654,11 @@ pub fn parse_pmx(data: &[u8]) -> Result<PmxModel, ModelError> {
                 name,
                 bone,
                 group,
+                mask,
+                shape,
+                size,
+                position,
+                rotation,
                 mode,
             });
         }

@@ -1,18 +1,35 @@
-//! ビル側面への 3D 歌詞テクスチャラスタライズ＆描画（仕様書 4 節）。
+//! 歌詞の字幕描画（仕様書 4 節）。
 //!
-//! `cosmic-text` で日本語・英語の歌詞を白固定でテクスチャへ描き、
-//! `select_lyric_facade` が選んだカメラ正面寄り・中央セーフゾーン外のビル側面クワッドへ投影する。
+//! `cosmic-text` で日本語・英語の歌詞を白固定でテクスチャへ描き、画面下中央に字幕として重ねる。
+//! （以前はビル側面に貼っていた。読みやすさのため字幕に変更）
 
 use bytemuck::{Pod, Zeroable};
-use camera_engine::EvaluatedCamera;
-use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
-use stage_score::ActiveLyric;
+use cosmic_text::{
+    Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
+};
+use glam::Vec3;
 
-use crate::city_geometry::{LyricFacade, select_lyric_facade};
-use crate::scene::DEPTH_FORMAT;
+use crate::city_renderer::STAGE_DEPTH_FORMAT;
 
-const TEX_W: u32 = 1024;
-const TEX_H: u32 = 256;
+/// 字幕に出す歌詞 1 行。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveLyric {
+    pub line_index: usize,
+    pub text: String,
+    /// 行のフェードイン/アウト込みの不透明度 (`0.0..=1.0`)
+    pub alpha: f32,
+    /// 確からしさ (`0.0..=1.0`)。低い行は小さく・弱く表示する
+    pub confidence: f32,
+    /// 行内の進行度 (`0.0..=1.0`)
+    pub progress: f32,
+}
+
+const TEX_W: u32 = 2048;
+const TEX_H: u32 = 384;
+/// 字幕の横幅の半分（NDC。1.0 で画面幅いっぱい）
+const SUBTITLE_WIDTH: f32 = 0.44;
+/// 字幕の下端の位置（画面の高さに対する割合）
+const SUBTITLE_BOTTOM: f32 = 0.05;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -160,7 +177,7 @@ impl LyricWallRenderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
+                format: STAGE_DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
@@ -197,8 +214,6 @@ impl LyricWallRenderer {
     pub fn prepare(
         &mut self,
         queue: &wgpu::Queue,
-        facades: &[LyricFacade],
-        camera: &EvaluatedCamera,
         lyric: &ActiveLyric,
         width: u32,
         height: u32,
@@ -237,18 +252,17 @@ impl LyricWallRenderer {
             self.cached_line = Some((lyric.line_index, lyric.text.clone()));
         }
 
-        let facade = select_lyric_facade(facades, camera, width, height);
-
-        // 確からしさが低い行はサイズも小さく抑える（仕様書 4 節）
-        let conf_scale = 0.65 + 0.35 * lyric.confidence.clamp(0.0, 1.0);
-        let hw = facade.width * 0.5 * conf_scale;
-        let hh = (facade.width * 0.25 * 0.5).min(facade.height * 0.5) * conf_scale;
-        let p_center = facade.center + facade.normal * 0.45;
-
-        let tl = p_center - facade.right * hw + facade.up * hh;
-        let tr = p_center + facade.right * hw + facade.up * hh;
-        let br = p_center + facade.right * hw - facade.up * hh;
-        let bl = p_center - facade.right * hw - facade.up * hh;
+        // 画面下中央の字幕（NDC で配置）。確からしさが低い行は小さく抑える（仕様書 4 節）
+        let conf_scale = 0.75 + 0.25 * lyric.confidence.clamp(0.0, 1.0);
+        let aspect = width.max(1) as f32 / height.max(1) as f32;
+        let hw = SUBTITLE_WIDTH * conf_scale;
+        let hh = hw * aspect * (TEX_H as f32 / TEX_W as f32);
+        let cy = -1.0 + SUBTITLE_BOTTOM * 2.0 + hh;
+        let z = 0.0;
+        let tl = Vec3::new(-hw, cy + hh, z);
+        let tr = Vec3::new(hw, cy + hh, z);
+        let br = Vec3::new(hw, cy - hh, z);
+        let bl = Vec3::new(-hw, cy - hh, z);
 
         let verts = [
             LyricVertex {
@@ -279,7 +293,7 @@ impl LyricWallRenderer {
         queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&verts));
 
         let uniform = LyricUniform {
-            view_proj: camera.view_proj.to_cols_array_2d(),
+            view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
             params: [lyric.alpha, lyric.confidence, lyric.progress, 0.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
@@ -296,26 +310,29 @@ impl LyricWallRenderer {
     fn rasterize_lyric_rgba(&mut self, text: &str) -> Vec<u8> {
         let mut rgba = vec![0u8; (TEX_W * TEX_H * 4) as usize];
 
-        let char_len = text.chars().count();
-        let font_size = if char_len > 28 {
-            64.0
-        } else if char_len > 18 {
-            86.0
-        } else {
-            112.0
-        };
-        let line_height = font_size * 1.28;
-        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
-        buffer.set_size(
+        // 長い行は 2 行まで折り返し、それでも収まらなければ文字を小さくする
+        let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
+        let mut font_size = 150.0f32;
+        let mut buffer = Buffer::new(
             &mut self.font_system,
-            Some((TEX_W - 24) as f32),
-            Some((TEX_H - 16) as f32),
+            Metrics::new(font_size, font_size * 1.2),
         );
+        buffer.set_size(&mut self.font_system, Some((TEX_W - 48) as f32), None);
+        loop {
+            buffer.set_metrics(
+                &mut self.font_system,
+                Metrics::new(font_size, font_size * 1.2),
+            );
+            buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
+            buffer.shape_until_scroll(&mut self.font_system, false);
+            let runs = buffer.layout_runs().count() as f32;
+            if (runs <= 2.0 && runs * font_size * 1.2 <= (TEX_H - 16) as f32) || font_size <= 40.0 {
+                break;
+            }
+            font_size *= 0.88;
+        }
+        let line_height = font_size * 1.2;
 
-        let attrs = Attrs::new()
-            .family(Family::SansSerif)
-            .weight(Weight::BOLD);
-        buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
         for line in &mut buffer.lines {
             line.set_align(Some(Align::Center));
         }
@@ -325,7 +342,7 @@ impl LyricWallRenderer {
         let num_runs = buffer.layout_runs().count().max(1) as f32;
         let total_h = num_runs * line_height;
         let y_offset = (((TEX_H as f32) - total_h) * 0.5).max(8.0) as i32;
-        let x_offset = 12i32;
+        let x_offset = 24i32;
 
         let white = Color::rgb(255, 255, 255);
         buffer.draw(
